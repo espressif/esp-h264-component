@@ -42,6 +42,7 @@ typedef struct esp_h264_param {
     esp_h264_mutex_t           mutex;
 #if HAL_CONFIG(CHIP_SUPPORT_MIN_REV) >= 300
     h264_dma_pbyte_t           pbyte;
+    esp_h264_raw_format_t      pending_pic_type;
 #endif
     float                      bpp;
     esp_h264_raw_format_t      pic_type;
@@ -193,6 +194,46 @@ static esp_h264_err_t force_idr(esp_h264_enc_param_handle_t handle)
     __atomic_store_n(&param->force_idr, true, __ATOMIC_RELEASE);
     return ESP_H264_ERR_OK;
 }
+
+#if HAL_CONFIG(CHIP_SUPPORT_MIN_REV) >= 300
+esp_h264_err_t esp_h264_enc_hw_queue_input_format(esp_h264_enc_param_hw_handle_t handle,
+        esp_h264_raw_format_t pic_type)
+{
+    if (!ESP_H264_HW_IS_SUPPORTED_PIC_TYPE(pic_type)) {
+        return ESP_H264_ERR_ARG;
+    }
+    esp_h264_param_t *param = __containerof(handle, esp_h264_param_t, hw_base);
+    esp_h264_mutex_lock(param->mutex, ESP_H264_MAX_DELAY);
+    /* Do not touch MMIO or active DMA parameters from the setter. The latest
+     * accepted request is applied at the next valid frame boundary. */
+    param->pending_pic_type = pic_type;
+    esp_h264_mutex_unlock(param->mutex);
+    return ESP_H264_ERR_OK;
+}
+
+esp_h264_err_t esp_h264_enc_hw_prepare_input_format(esp_h264_enc_param_hw_handle_t handle,
+        uint32_t input_len)
+{
+    esp_h264_param_t *param = __containerof(handle, esp_h264_param_t, hw_base);
+    esp_h264_raw_format_t pic_type = param->pending_pic_type;
+    float bpp = ESP_H264_GET_BPP_BY_PIC_TYPE(pic_type);
+    uint32_t required = (uint32_t)((uint32_t)param->width * param->height * bpp);
+    if (input_len < required) {
+        /* Keep the pending request and any pending IDR intact for a retry. */
+        ESP_H264_LOGE(TAG, "Input buffer too small for requested format: %u < %u",
+                      (unsigned)input_len, (unsigned)required);
+        return ESP_H264_ERR_ARG;
+    }
+    if (param->pic_type != pic_type) {
+        h264_hal_set_ori_color_space(param->device, esp_h264_get_color_space_by_pic_type(pic_type));
+        param->pbyte = esp_h264_get_pbyte_by_pic_type(pic_type);
+        param->bpp = bpp;
+        param->pic_type = pic_type;
+        __atomic_store_n(&param->force_idr, true, __ATOMIC_RELEASE);
+    }
+    return ESP_H264_ERR_OK;
+}
+#endif
 
 /** HW special parameter configure */
 static esp_h264_err_t cfg_roi(esp_h264_enc_param_hw_handle_t handle, esp_h264_enc_roi_cfg_t cfg)
@@ -447,6 +488,7 @@ esp_h264_err_t esp_h264_enc_hw_new_param(esp_h264_enc_hw_param_cfg_t *cfg, esp_h
     /** Set the picture type */
     h264_hal_set_ori_color_space(param->device, esp_h264_get_color_space_by_pic_type(cfg->pic_type));
     param->pbyte = esp_h264_get_pbyte_by_pic_type(cfg->pic_type);
+    param->pending_pic_type = cfg->pic_type;
 #endif
     /** Get the bits per pixel */
     param->pic_type = cfg->pic_type;

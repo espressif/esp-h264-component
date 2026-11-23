@@ -235,9 +235,23 @@ static esp_h264_err_t enc_process(esp_h264_enc_handle_t enc, esp_h264_enc_in_fra
             !esp_h264_buf_dma_reachable(out_frame->raw_data.buffer)) {
         return ESP_H264_ERR_ARG;
     }
+    /* Keep format selection, input cache writeback, DMA configuration and
+     * frame state within the same serialized frame boundary. */
+    esp_h264_mutex_t mutex;
+    esp_h264_enc_hw_get_mutex(hw_hd->param_hd, &mutex);
+    esp_h264_mutex_lock(mutex, ESP_H264_MAX_DELAY);
+    out_frame->length = 0;
+#if HAL_CONFIG(CHIP_SUPPORT_MIN_REV) >= 300
+    ret = esp_h264_enc_hw_prepare_input_format(hw_hd->param_hd, in_frame->raw_data.len);
+    if (ret != ESP_H264_ERR_OK) {
+        esp_h264_mutex_unlock(mutex);
+        return ret;
+    }
+#endif
     out_frame->dts = in_frame->pts;
     out_frame->pts = in_frame->pts;
     out_frame->frame_type = ESP_H264_FRAME_TYPE_P;
+    esp_h264_cache_check_and_writeback(in_frame->raw_data.buffer, in_frame->raw_data.len);
     uint8_t gop = 0;
     esp_h264_enc_get_gop(&hw_hd->param_hd->base, &gop);
     bool force_idr = esp_h264_enc_hw_take_force_idr(hw_hd->param_hd)
@@ -251,13 +265,6 @@ static esp_h264_err_t enc_process(esp_h264_enc_handle_t enc, esp_h264_enc_in_fra
         hw_hd->gop = gop;
         hw_hd->frame_num = 0;
     }
-    esp_h264_cache_check_and_writeback(in_frame->raw_data.buffer, in_frame->raw_data.len);
-    /** In multi-thread, the parameter cannot be set in encoding.
-     *  `mutex` is for thread safety.
-    */
-    esp_h264_mutex_t mutex;
-    esp_h264_enc_hw_get_mutex(hw_hd->param_hd, &mutex);
-    esp_h264_mutex_lock(mutex, ESP_H264_MAX_DELAY);
     bool patch_grey = esp_h264_enc_hw_get_pic_type(hw_hd->param_hd) == ESP_H264_RAW_FMT_GREY;
     ret = h264_hw_enc_gop_mode_process(hw_hd, in_frame->raw_data.buffer,
                                        out_frame->raw_data.buffer,
@@ -275,7 +282,6 @@ static esp_h264_err_t enc_process(esp_h264_enc_handle_t enc, esp_h264_enc_in_fra
             out_frame->length = 0;
         }
     }
-    esp_h264_mutex_unlock(mutex);
     /** Any non-OK result -- including ESP_H264_ERR_OVERFLOW -- means the caller did not receive
      *  a usable, complete bitstream for this frame. Even when the HW's own reconstruction
      *  completed internally on overflow (only the coded output was truncated), any external
@@ -284,11 +290,11 @@ static esp_h264_err_t enc_process(esp_h264_enc_handle_t enc, esp_h264_enc_in_fra
      *  frame back to IDR here too, matching how other (fatal) errors are already handled. */
     if (ret != ESP_H264_ERR_OK) {
         hw_hd->frame_num = 0;
-        h264_sleep_retention_arm_canary();
-        return ret;
+    } else {
+        hw_hd->frame_num++;
     }
-    hw_hd->frame_num++;
     h264_sleep_retention_arm_canary();
+    esp_h264_mutex_unlock(mutex);
     return ret;
 }
 
@@ -482,6 +488,21 @@ __exit__:
     enc_del(&hw_hd->base);
     *out_enc = NULL;
     return ret;
+}
+
+esp_h264_err_t esp_h264_enc_hw_set_input_format(esp_h264_enc_handle_t enc,
+        esp_h264_raw_format_t pic_type)
+{
+    if (!enc || enc->process != enc_process) {
+        return ESP_H264_ERR_ARG;
+    }
+#if HAL_CONFIG(CHIP_SUPPORT_MIN_REV) >= 300
+    esp_h264_hw_handle_t *hw_hd = __containerof(enc, esp_h264_hw_handle_t, base);
+    return esp_h264_enc_hw_queue_input_format(hw_hd->param_hd, pic_type);
+#else
+    (void)pic_type;
+    return ESP_H264_ERR_UNSUPPORTED;
+#endif
 }
 
 esp_h264_err_t esp_h264_enc_hw_get_param_hd(esp_h264_enc_handle_t enc, esp_h264_enc_param_hw_handle_t *out_param)
