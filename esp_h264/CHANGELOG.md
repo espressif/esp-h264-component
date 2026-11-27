@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- Fixed possible hangup caused by read-modify-writes of `HP_SYS_CLKRST` registers without the RCC spinlock
+  - ex. A concurrent AES or SHA update can be written back stale and hang those engines
+
 ## 1.5.1
 
 ### Fixes
