@@ -34,6 +34,10 @@ static inline void h264_ll_reset_register(int group_id)
     HP_SYS_CLKRST.hp_rst_en2.reg_rst_en_h264 = 0;
 }
 
+/// use a macro to wrap the function, force the caller to use it in a critical section
+/// the critical section needs to declare the __DECLARE_RCC_ATOMIC_ENV variable in advance
+#define h264_ll_reset_register(...) (void)__DECLARE_RCC_ATOMIC_ENV; h264_ll_reset_register(__VA_ARGS__)
+
 /**
  * @brief  Enable the H264 clock for H264 encoder module
  *
@@ -45,6 +49,10 @@ static inline void h264_ll_enable_bus_clock(int group_id, bool enable)
     (void)group_id;
     HP_SYS_CLKRST.soc_clk_ctrl1.reg_h264_sys_clk_en = enable;
 }
+
+/// use a macro to wrap the function, force the caller to use it in a critical section
+/// the critical section needs to declare the __DECLARE_RCC_ATOMIC_ENV variable in advance
+#define h264_ll_enable_bus_clock(...) (void)__DECLARE_RCC_ATOMIC_ENV; h264_ll_enable_bus_clock(__VA_ARGS__)
 
 /**
  * @brief  Enable h264 clock
@@ -58,6 +66,10 @@ static inline void h264_ll_enable_dma_clock(int group_id, bool enable)
     HP_SYS_CLKRST.peri_clk_ctrl26.reg_h264_clk_en = enable;
 }
 
+/// use a macro to wrap the function, force the caller to use it in a critical section
+/// the critical section needs to declare the __DECLARE_RCC_ATOMIC_ENV variable in advance
+#define h264_ll_enable_dma_clock(...) (void)__DECLARE_RCC_ATOMIC_ENV; h264_ll_enable_dma_clock(__VA_ARGS__)
+
 /**
  * @brief  Set the clock source for the H264 interface
  *
@@ -70,6 +82,10 @@ static inline void h264_ll_set_dma_clock_source(int group_id, int source)
     (void)source;
     HP_SYS_CLKRST.peri_clk_ctrl26.reg_h264_clk_src_sel = 1;
 }
+
+/// use a macro to wrap the function, force the caller to use it in a critical section
+/// the critical section needs to declare the __DECLARE_RCC_ATOMIC_ENV variable in advance
+#define h264_ll_set_dma_clock_source(...) (void)__DECLARE_RCC_ATOMIC_ENV; h264_ll_set_dma_clock_source(__VA_ARGS__)
 
 /**
  * @brief  Get stream configure handle
