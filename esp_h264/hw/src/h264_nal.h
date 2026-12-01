@@ -13,6 +13,10 @@
 extern "C" {
 #endif
 
+/* `buffer` is NULL, `len` < 8, or the finished NAL does not fit in `len`.
+ * The buffer contents are then undefined. A fit returns the full bit count. */
+#define ESP_H264_NAL_LEN_TOO_SMALL  (-1)
+
 /**
  * @brief  Configure sequence parameter set (SPS)
  *
@@ -23,9 +27,10 @@ extern "C" {
  * @param  fps     Frame per second
  *
  * @return
- *       - The bit length of SPS
+ *       - Bit length of the SPS
+ *       - ESP_H264_NAL_LEN_TOO_SMALL  If `len` cannot hold the SPS
  */
-uint16_t esp_h264_enc_set_sps(uint8_t *buffer, uint16_t len, uint16_t height, uint16_t width, uint8_t fps);
+int esp_h264_enc_set_sps(uint8_t *buffer, uint16_t len, uint16_t height, uint16_t width, uint8_t fps);
 
 /**
  * @brief  Configure picture parameter set (PPS)
@@ -36,9 +41,10 @@ uint16_t esp_h264_enc_set_sps(uint8_t *buffer, uint16_t len, uint16_t height, ui
  * @param  db_ena  The de-blocking filter is enable or not. true  enable false  disable
  *
  * @return
- *       - The bit length of PPS
+ *       - Bit length of the PPS
+ *       - ESP_H264_NAL_LEN_TOO_SMALL  If `len` cannot hold the PPS
  */
-uint16_t esp_h264_enc_set_pps(uint8_t *buffer, uint16_t len, uint8_t qp, bool db_ena);
+int esp_h264_enc_set_pps(uint8_t *buffer, uint16_t len, uint8_t qp, bool db_ena);
 
 /**
  * @brief  Set the slice header
@@ -51,9 +57,10 @@ uint16_t esp_h264_enc_set_pps(uint8_t *buffer, uint16_t len, uint8_t qp, bool db
  * @param  db_ena     The de-blocking filter is enable or not, true: enable, false: disable
  *
  * @return
- *       - The bit length of slice header
+ *       - Bit length of the slice header
+ *       - ESP_H264_NAL_LEN_TOO_SMALL  If `len` cannot hold the slice header and one picture byte
  */
-uint16_t esp_h264_enc_hw_set_slice(uint8_t *buffer, uint32_t len, bool is_iframe, uint32_t frame_num, int8_t qp_delta, bool db_ena);
+int esp_h264_enc_hw_set_slice(uint8_t *buffer, uint32_t len, bool is_iframe, uint32_t frame_num, int8_t qp_delta, bool db_ena);
 
 #ifdef __cplusplus
 }

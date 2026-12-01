@@ -136,7 +136,19 @@ static esp_h264_err_t h264_hw_enc_gop_mode_process(esp_h264_hw_handle_t *hw_hd, 
 #endif
 
     /** Configure slice header */
-    slice_nal_len += esp_h264_enc_hw_set_slice((uint8_t *)slice_start_code, out_frame_size - (slice_nal_len >> 3), !hw_hd->frame_num, hw_hd->frame_num, qp_delta, true);
+    uint32_t hdr_bytes = slice_nal_len >> 3;
+    if (hdr_bytes >= out_frame_size) {
+        ESP_H264_LOGE(TAG, "Out buffer too small for slice header");
+        *out_len = 0;
+        return ESP_H264_ERR_MEM;
+    }
+    int slice_bits = esp_h264_enc_hw_set_slice((uint8_t *)slice_start_code, out_frame_size - hdr_bytes, !hw_hd->frame_num, hw_hd->frame_num, qp_delta, true);
+    if (slice_bits < 0) {
+        ESP_H264_LOGE(TAG, "Out buffer too small for slice header");
+        *out_len = 0;
+        return ESP_H264_ERR_MEM;
+    }
+    slice_nal_len += slice_bits;
     /** The descriptor's buffer must aligned 8 byte. */
     uint8_t *bs = esp_h264_enc_hw_slice_header_align8(out_frame, slice_nal_len, &hw_hd->h264_hal);
     int out_frame_len = (bs - out_frame);

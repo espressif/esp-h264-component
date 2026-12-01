@@ -41,6 +41,7 @@ esp_h264_err_t esp_h264_enc_dual_process(esp_h264_enc_dual_handle_t enc, esp_h26
 esp_h264_err_t esp_h264_enc_dual_close(esp_h264_enc_dual_handle_t enc)
 {
     ESP_H264_RET_ON_FALSE(enc, ESP_H264_ERR_ARG, TAG, "Invalid h264 handle");
+    ESP_H264_RET_ON_FALSE(enc->close, ESP_H264_ERR_UNSUPPORTED, TAG, "Close function is not supported yet");
     return enc->close(enc);
 }
 

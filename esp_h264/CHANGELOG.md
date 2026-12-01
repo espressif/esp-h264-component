@@ -4,6 +4,10 @@
 
 ### Fixes
 
+- NAL writer stores a partial last byte and returns `ESP_H264_NAL_LEN_TOO_SMALL` when the buffer cannot hold the SPS, PPS, or slice header. A short output buffer no longer wraps the slice DMA length. Constrained Baseline SPS sets `direct_8x8_inference_flag`
+- Disabling ROI clears all 8 regions. Region QP readback sign-extends the 7-bit field
+- Light-sleep retention below revision 300 skips `pbyte`. The deblock-temp trigger is at least 3 macroblocks. Init failure returns `ESP_H264_ERR_FAIL`
+- Software `set_bitrate` raises max bitrate before a higher target. Odd width or height is rejected. RC and decoder allocation failure return `ESP_H264_ERR_MEM`
 - Fixed possible hangup caused by read-modify-writes of `HP_SYS_CLKRST` registers without the RCC spinlock
   - ex. A concurrent AES or SHA update can be written back stale and hang those engines
 
