@@ -65,7 +65,15 @@ typedef struct {
     int      bits_left;
     int      zero_run;  /*<! Count (capped at 2) of consecutive 0x00 bytes just emitted,
                              used to insert emulation_prevention_three_byte. */
+    uint8_t  cur;       /*<! Byte being assembled. Kept off `p` so a short buffer is not read. */
 } bs_t;
+
+#define NAL_LEN_TOO_SMALL  ESP_H264_NAL_LEN_TOO_SMALL
+
+static int nal_buf_ready(const uint8_t *buffer, uint32_t len)
+{
+    return buffer != NULL && len >= 8;
+}
 
 static int level_idcl(int width, int height, int fps)
 {
@@ -110,15 +118,22 @@ static void bs_emit_byte(bs_t *b, uint8_t byte)
 static void bs_write_u1(bs_t *b, uint32_t v)
 {
     b->bits_left--;
+    b->cur |= (uint8_t)((v & 0x01u) << b->bits_left);
+    /* The last byte of an RBSP or slice header is often partial. It must sit in
+     * the buffer: nal_bs_size() counts it, and the encoder copies it into the
+     * hardware slice-header registers. */
     if (!BS_EOF(b)) {
-        (*(b->p)) |= ((v & 0x01) << b->bits_left);
+        b->p[0] = b->cur;
     }
     if (b->bits_left == 0) {
-        bs_emit_byte(b, b->p[0]);
+        bs_emit_byte(b, b->cur);
+        b->cur = 0;
+        b->bits_left = 8;
+        /* Same as the previous writer: the next byte starts at 0. A partial
+         * byte is already stored above and is not cleared here. */
         if (!BS_EOF(b)) {
             b->p[0] = 0;
         }
-        b->bits_left = 8;
     }
 }
 
@@ -170,8 +185,27 @@ static int nal_bs_size(bs_t *b)
     return bits_len;
 }
 
-uint16_t esp_h264_enc_set_sps(uint8_t *buffer, uint16_t len, uint16_t height, uint16_t width, uint8_t fps)
+static int nal_bits_if_fit(int nal_bits, uint32_t len)
 {
+    if (((uint32_t)nal_bits >> 3) > len) {
+        return NAL_LEN_TOO_SMALL;
+    }
+    return nal_bits;
+}
+
+static int nal_bits_if_room(int nal_bits, uint32_t len)
+{
+    if (((uint32_t)nal_bits >> 3) >= len) {
+        return NAL_LEN_TOO_SMALL;
+    }
+    return nal_bits;
+}
+
+int esp_h264_enc_set_sps(uint8_t *buffer, uint16_t len, uint16_t height, uint16_t width, uint8_t fps)
+{
+    if (!nal_buf_ready(buffer, len)) {
+        return NAL_LEN_TOO_SMALL;
+    }
     uint32_t *start_code = (uint32_t *)buffer;
     start_code[0] = 0x01000000;
     bs_t bs = {
@@ -180,7 +214,6 @@ uint16_t esp_h264_enc_set_sps(uint8_t *buffer, uint16_t len, uint16_t height, ui
         .p = buffer + 4,
         .start = buffer + 4,
     };
-    bs.p[0] = 0;
     uint8_t forbidden_zero_bit = 0;
     uint8_t nal_ref_idc = 3;
     uint8_t nal_unit_type = 7;
@@ -203,7 +236,9 @@ uint16_t esp_h264_enc_set_sps(uint8_t *buffer, uint16_t len, uint16_t height, ui
     int pic_width_in_mbs_minus1 = (xsize >> 4) - 1;
     int pic_height_in_map_units_minus1 = (ysize >> 4) - 1;
     uint8_t frame_mbs_only_flag = 1;
-    uint8_t direct_8x8_inference_flag = 0;
+    /* Constrained Baseline (constraint_set1_flag) requires this flag to be 1.
+     * Baseline has no B slices, so the flag does not change decoded pixels. */
+    uint8_t direct_8x8_inference_flag = 1;
     uint8_t frame_cropping_flag = (width % 16 != 0) || (height % 16 != 0);
     /* Signal fps in VUI timing_info so decoders can recover:
      * fps = time_scale / (2 * num_units_in_tick)  (progressive, fixed frame rate)
@@ -278,11 +313,14 @@ uint16_t esp_h264_enc_set_sps(uint8_t *buffer, uint16_t len, uint16_t height, ui
         bs_write_u(&bs, bitstream_restriction_flag, 1);
     }
     bs_rbsp_trailing(&bs);
-    return nal_bs_size(&bs) + 32;
+    return nal_bits_if_fit(nal_bs_size(&bs) + 32, len);
 }
 
-uint16_t esp_h264_enc_set_pps(uint8_t *buffer, uint16_t len, uint8_t qp, bool db_ena)
+int esp_h264_enc_set_pps(uint8_t *buffer, uint16_t len, uint8_t qp, bool db_ena)
 {
+    if (!nal_buf_ready(buffer, len)) {
+        return NAL_LEN_TOO_SMALL;
+    }
     uint32_t *start_code = (uint32_t *)buffer;
     start_code[0] = 0x01000000;
     bs_t bs = {
@@ -291,7 +329,6 @@ uint16_t esp_h264_enc_set_pps(uint8_t *buffer, uint16_t len, uint8_t qp, bool db
         .p = buffer + 4,
         .start = buffer + 4,
     };
-    bs.p[0] = 0;
     uint8_t forbidden_zero_bit = 0;
     uint8_t nal_ref_idc = 3;
     uint8_t nal_unit_type = 8;
@@ -336,14 +373,16 @@ uint16_t esp_h264_enc_set_pps(uint8_t *buffer, uint16_t len, uint8_t qp, bool db
     bs_write_u(&bs, constrained_intra_pred_flag, 1);
     bs_write_u(&bs, redundant_pic_cnt_present_flag, 1);
     bs_rbsp_trailing(&bs);
-    uint16_t nal_size = nal_bs_size(&bs) + 32;
-    return nal_size;
+    return nal_bits_if_fit(nal_bs_size(&bs) + 32, len);
 }
 
-uint16_t esp_h264_enc_hw_set_slice(uint8_t *buffer, uint32_t len, bool is_iframe, uint32_t frame_num, int8_t qp_delta, bool db_ena)
+int esp_h264_enc_hw_set_slice(uint8_t *buffer, uint32_t len, bool is_iframe, uint32_t frame_num, int8_t qp_delta, bool db_ena)
 {
-    uint32_t *start_code = (uint32_t *)buffer;
+    if (!nal_buf_ready(buffer, len)) {
+        return NAL_LEN_TOO_SMALL;
+    }
     /* HW placeholder; caller rewrites Annex-B start code (0x00000001 LE) after encode */
+    uint32_t *start_code = (uint32_t *)buffer;
     start_code[0] = 0xffffffff;
     bs_t bs = {
         .bits_left = 8,
@@ -351,7 +390,6 @@ uint16_t esp_h264_enc_hw_set_slice(uint8_t *buffer, uint32_t len, bool is_iframe
         .p = buffer + 4,
         .start = buffer + 4,
     };
-    bs.p[0] = 0;
     uint8_t forbidden_zero_bit = 0;
     uint8_t nal_ref_idc = is_iframe ? 3 : 2;
     uint8_t nal_unit_type = is_iframe ? 5 : 1;
@@ -399,7 +437,7 @@ uint16_t esp_h264_enc_hw_set_slice(uint8_t *buffer, uint32_t len, bool is_iframe
             bs_write_se(&bs, slice_beta_offset_div2);
         }
     }
-    uint16_t nal_size = nal_bs_size(&bs) + 32;
+    int nal_size = nal_bs_size(&bs) + 32;
     /*
      * Flash encryption on, 16-byte phase: when the byte offset implied by (nal_size >> 3) has
      * (offset % 16) >= 8, prepend an AUD (NAL type 9) before the slice RBSP (starts at buffer+4
@@ -425,5 +463,5 @@ uint16_t esp_h264_enc_hw_set_slice(uint8_t *buffer, uint32_t len, bool is_iframe
         }
     }
 #endif
-    return nal_size;
+    return nal_bits_if_room(nal_size, len);
 }

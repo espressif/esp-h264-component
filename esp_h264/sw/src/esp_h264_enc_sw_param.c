@@ -68,13 +68,18 @@ static esp_h264_err_t set_bitrate(esp_h264_enc_param_t *handle, uint32_t bitrate
 {
     esp_h264_enc_sw_param_t *param = __containerof(handle, esp_h264_enc_sw_param_t, sw_base);
     ISVCEncoder *pPtrEnc = param->pPtrEnc;
-    SBitrateInfo info;
-    info.iLayer = SPATIAL_LAYER_ALL;
-    (*pPtrEnc)->GetOption(pPtrEnc, ENCODER_OPTION_MAX_BITRATE, &info);
-    (*pPtrEnc)->GetOption(pPtrEnc, ENCODER_OPTION_BITRATE, &info);
-    info.iBitrate = bitrate;
-    info.iLayer = SPATIAL_LAYER_ALL;
-    if (info.iBitrate < bitrate) {
+    SBitrateInfo max_info = {
+        .iLayer = SPATIAL_LAYER_ALL,
+    };
+    (*pPtrEnc)->GetOption(pPtrEnc, ENCODER_OPTION_MAX_BITRATE, &max_info);
+
+    SBitrateInfo info = {
+        .iLayer = SPATIAL_LAYER_ALL,
+        .iBitrate = (int32_t)bitrate,
+    };
+    /* OpenH264 rejects a target above the current max. Raise max first. */
+    if (max_info.iBitrate < info.iBitrate) {
+        ESP_H264_LOGW(TAG, "Raise max bitrate from %d to %d", (int)max_info.iBitrate, (int)info.iBitrate);
         (*pPtrEnc)->SetOption(pPtrEnc, ENCODER_OPTION_MAX_BITRATE, &info);
         info.iLayer = SPATIAL_LAYER_0;
         (*pPtrEnc)->SetOption(pPtrEnc, ENCODER_OPTION_MAX_BITRATE, &info);
@@ -118,7 +123,7 @@ esp_h264_err_t esp_h264_enc_sw_new_param(esp_h264_enc_sw_param_cfg_t *cfg, esp_h
     /** Create a new parameter handle */
     uint32_t actual_size;
     esp_h264_enc_sw_param_t *param = (esp_h264_enc_sw_param_t *)esp_h264_calloc_prefer(1, sizeof(esp_h264_enc_sw_param_t), &actual_size, ESP_H264_MEM_SPIRAM, ESP_H264_MEM_INTERNAL);
-    ESP_H264_RET_ON_FALSE(param, ESP_H264_ERR_ARG, TAG, "No memory for handle");
+    ESP_H264_RET_ON_FALSE(param, ESP_H264_ERR_MEM, TAG, "No memory for handle");
 
     /* Parameter initalization */
     param->pPtrEnc = cfg->device;

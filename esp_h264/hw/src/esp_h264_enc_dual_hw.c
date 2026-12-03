@@ -136,7 +136,19 @@ static inline esp_h264_err_t h264_hw_enc_frame_mode_process(esp_h264_hw_handle_t
         slice_nal_len += nal_bit_len;
     }
     /** Configure slice header */
-    slice_nal_len += esp_h264_enc_hw_set_slice((uint8_t *)slice_start_code, out_frame_size - (slice_nal_len >> 3), !hw_hd->frame_num, hw_hd->frame_num, qp_delta, true);
+    uint32_t hdr_bytes = slice_nal_len >> 3;
+    if (hdr_bytes >= out_frame_size) {
+        ESP_H264_LOGE(TAG, "Out buffer too small for slice header");
+        *out_len = 0;
+        return ESP_H264_ERR_MEM;
+    }
+    int slice_bits = esp_h264_enc_hw_set_slice((uint8_t *)slice_start_code, out_frame_size - hdr_bytes, !hw_hd->frame_num, hw_hd->frame_num, qp_delta, true);
+    if (slice_bits < 0) {
+        ESP_H264_LOGE(TAG, "Out buffer too small for slice header");
+        *out_len = 0;
+        return ESP_H264_ERR_MEM;
+    }
+    slice_nal_len += slice_bits;
     uint8_t *bs = esp_h264_enc_hw_slice_header_align8(out_frame, slice_nal_len, &hw_hd->h264_hal);
     int out_frame_len = (bs - out_frame);
     /* See single HW encoder: drop the header cache line before DMA2D writes. */
@@ -154,7 +166,7 @@ static inline esp_h264_err_t h264_hw_enc_frame_mode_process(esp_h264_hw_handle_t
     /** Start HW encoding */
     h264_start_frame_mode_enc(!hw_hd->frame_num, &hw_hd->h264_hal, &hw_hd->dma2d_hal);
 
-    if (esp_h264_mutex_lock(hw_hd->frame_done, (TickType_t)1000) != pdTRUE) {
+    if (esp_h264_mutex_lock(hw_hd->frame_done, (TickType_t)H264_TIME_OUT) != pdTRUE) {
         *out_len = 0;
         uint32_t bs_intraw = h264_dma_hal_get_bs_intr(&hw_hd->dma2d_hal);
         h264_dma_hal_idle();

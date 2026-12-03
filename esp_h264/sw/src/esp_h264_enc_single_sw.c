@@ -79,8 +79,11 @@ static void fill_enc_param(SEncParamExt *sParam, const esp_h264_enc_cfg_sw_t *cf
 
 static esp_h264_err_t esp_h264_enc_sw_res_check(int width, int height)
 {
+    /* 4:2:0 needs even width and height. yuyv2iyuv steps by 2. */
     if ((width >= ESP_H264_SW_MIN_WIDTH)
-            && (height >= ESP_H264_SW_MIN_HEIGHT)) {
+            && (height >= ESP_H264_SW_MIN_HEIGHT)
+            && ((width & 1) == 0)
+            && ((height & 1) == 0)) {
         return ESP_H264_ERR_OK;
     }
     return ESP_H264_ERR_FAIL;
