@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2024-2025 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2024-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unity.h>
+#include "esp_timer.h"
 #include "esp_h264_hw_enc_test.h"
 #include "esp_h264_sw_enc_test.h"
 #include "esp_h264_sw_dec_test.h"
@@ -20,25 +21,299 @@ static int16_t res_height = 128;
 
 #if CONFIG_IDF_TARGET_ESP32P4
 
+#include "../../hw/src/esp_h264_gray_patch.h"
+#include "../../hw/src/h264_nal.h"
 #include "../../hw/src/h264_rc.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
 
 static int16_t res_width1 = 128;
 static int16_t res_height1 = 128;
 
+TEST_CASE("hw_nal_writer_exact_capacity_test", "[esp_h264]")
+{
+    enum { BUF_SIZE = 64, GUARD = 0xa5 };
+    _Alignas(16) uint8_t reference[BUF_SIZE];
+    _Alignas(16) uint8_t exact[BUF_SIZE];
+
+    int bits = esp_h264_enc_set_sps(reference, sizeof(reference), 128, 128, 30);
+    TEST_ASSERT_GREATER_THAN(0, bits);
+    uint32_t len = (uint32_t)bits / 8;
+    memset(exact, GUARD, sizeof(exact));
+    TEST_ASSERT_EQUAL(bits, esp_h264_enc_set_sps(exact, len, 128, 128, 30));
+    TEST_ASSERT_EQUAL_MEMORY(reference, exact, len);
+    TEST_ASSERT_EQUAL_HEX8(GUARD, exact[len]);
+    TEST_ASSERT_EQUAL(ESP_H264_NAL_LEN_TOO_SMALL, esp_h264_enc_set_sps(exact, len - 1, 128, 128, 30));
+
+    bits = esp_h264_enc_set_pps(reference, sizeof(reference), 26, true);
+    TEST_ASSERT_GREATER_THAN(0, bits);
+    len = (uint32_t)bits / 8;
+    memset(exact, GUARD, sizeof(exact));
+    TEST_ASSERT_EQUAL(bits, esp_h264_enc_set_pps(exact, len, 26, true));
+    TEST_ASSERT_EQUAL_MEMORY(reference, exact, len);
+    TEST_ASSERT_EQUAL_HEX8(GUARD, exact[len]);
+    TEST_ASSERT_EQUAL(ESP_H264_NAL_LEN_TOO_SMALL, esp_h264_enc_set_pps(exact, len - 1, 26, true));
+
+    bits = esp_h264_enc_hw_set_slice(reference, sizeof(reference), false, 1, 0, true);
+    TEST_ASSERT_GREATER_THAN(0, bits);
+    /* A P-slice header here ends partway through the final byte. */
+    len = (uint32_t)bits / 8 + 1;
+    memset(exact, GUARD, sizeof(exact));
+    TEST_ASSERT_EQUAL(bits, esp_h264_enc_hw_set_slice(exact, len, false, 1, 0, true));
+    TEST_ASSERT_EQUAL_MEMORY(reference, exact, len);
+    TEST_ASSERT_EQUAL_HEX8(GUARD, exact[len]);
+    TEST_ASSERT_EQUAL(ESP_H264_NAL_LEN_TOO_SMALL, esp_h264_enc_hw_set_slice(exact, len - 1, false, 1, 0, true));
+}
+
+TEST_CASE("hw_gray_intra16_chroma_patch_test", "[esp_h264][gray]")
+{
+    /* Each slice starts with an Intra16x16 MB0 with luma AC present.
+     * Chroma CBP 0 has no residual to patch. Chroma CBP 1 has one nonzero
+     * DC level per plane; only those two CAVLC blocks should change. */
+    static const uint8_t idr_no_chroma[] = {0, 0, 0, 1, 0x65, 0x88, 0x80, 0x4f, 0x1d, 0xd7, 0xff, 0xfc};
+    static const uint8_t p_no_chroma[] = {0, 0, 0, 1, 0x41, 0x9a, 0x02, 0x3e, 0x13, 0xeb, 0xff, 0xfe};
+    static const uint8_t idr_dc[] = {0, 0, 0, 1, 0x65, 0x88, 0x80, 0x4f, 0x09, 0x75, 0xff, 0xfe, 0x3e, 0x3f};
+    static const uint8_t idr_neutral[] = {0, 0, 0, 1, 0x65, 0x88, 0x80, 0x4f, 0x09, 0x75, 0xff, 0xfe, 0xb0};
+    /* RBSP ends in 0x80 (stop bit alone in the last byte); shifting left drops that byte with no trailing 0x00. */
+    static const uint8_t idr_dc_stop_boundary[] = {0, 0, 0, 1, 0x65, 0x88, 0x80, 0x4f, 0x09, 0x75, 0xff, 0xfe, 0x3e, 0x3e, 0x80};
+    static const uint8_t idr_neutral_stop_boundary[] = {0, 0, 0, 1, 0x65, 0x88, 0x80, 0x4f, 0x09, 0x75, 0xff, 0xfe, 0xa8};
+    static const uint8_t p_dc[] = {0, 0, 0, 1, 0x41, 0x9a, 0x02, 0x3e, 0x17, 0xeb, 0xff, 0xfc, 0x7c, 0x7e};
+    static const uint8_t p_neutral[] = {0, 0, 0, 1, 0x41, 0x9a, 0x02, 0x3e, 0x17, 0xeb, 0xff, 0xfd, 0x60};
+    static const uint8_t filler_nal[] = {0, 0, 0, 1, 0x0c, 0xff, 0xff, 0xff, 0x80};
+    static const struct {
+        const uint8_t *input;
+        const uint8_t *expected;
+        uint32_t input_len;
+        uint32_t expected_len;
+    } cases[] = {
+        {idr_no_chroma, idr_no_chroma, sizeof(idr_no_chroma), sizeof(idr_no_chroma)},
+        {p_no_chroma, p_no_chroma, sizeof(p_no_chroma), sizeof(p_no_chroma)},
+        {idr_dc, idr_neutral, sizeof(idr_dc), sizeof(idr_neutral)},
+        {idr_dc_stop_boundary, idr_neutral_stop_boundary, sizeof(idr_dc_stop_boundary), sizeof(idr_neutral_stop_boundary)},
+        {p_dc, p_neutral, sizeof(p_dc), sizeof(p_neutral)},
+    };
+    enum { HEADROOM = 2, GUARD = 0xa5 };
+    uint8_t data[sizeof(idr_dc_stop_boundary) + sizeof(filler_nal) + HEADROOM + 1];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        /* Verify macroblock parsing separately from the tail relocation. */
+        uint32_t dst_len = 0;
+        memcpy(data, cases[i].input, cases[i].input_len);
+        TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_gray_patch_frame(data, cases[i].input_len, cases[i].input_len, &dst_len));
+        TEST_ASSERT_EQUAL_UINT32(cases[i].expected_len, dst_len);
+        TEST_ASSERT_EQUAL_MEMORY(cases[i].expected, data, dst_len);
+
+        for (uint32_t spare = 0; spare <= HEADROOM; spare += HEADROOM) {
+            uint32_t src_len = cases[i].input_len + sizeof(filler_nal);
+            uint32_t capacity = src_len + spare;
+            memset(data, GUARD, sizeof(data));
+            memcpy(data, cases[i].input, cases[i].input_len);
+            memcpy(data + cases[i].input_len, filler_nal, sizeof(filler_nal));
+            dst_len = 0;
+            TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_gray_patch_frame(data, src_len, capacity, &dst_len));
+            TEST_ASSERT_EQUAL_UINT32(cases[i].expected_len + sizeof(filler_nal), dst_len);
+            TEST_ASSERT_EQUAL_MEMORY(cases[i].expected, data, cases[i].expected_len);
+            TEST_ASSERT_EQUAL_MEMORY(filler_nal, data + cases[i].expected_len, sizeof(filler_nal));
+            TEST_ASSERT_EQUAL_HEX8(GUARD, data[capacity]);
+        }
+    }
+}
+
+TEST_CASE("hw_gray_patch_tail_capacity_test", "[esp_h264][gray]")
+{
+    /* A synthetic slice whose chroma shift introduces two additional
+     * emulation-prevention bytes, despite decreasing the RBSP bit count. */
+    static const uint8_t slice[] = {
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x80, 0x4f, 0x09, 0x75, 0xff, 0xfe,
+        0x3e, 0x3e, 0x00, 0xff, 0x40, 0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x04,
+        0x40, 0x08, 0x08, 0x40, 0x00, 0x00, 0x03, 0x00, 0x00, 0x08, 0x10, 0x10,
+        0x20, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x10, 0x10, 0x40,
+        0xff, 0x08, 0x00, 0x10, 0x10, 0x00, 0x00, 0x20, 0x20, 0x80,
+    };
+    static const uint8_t patched[] = {
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x80, 0x4f, 0x09, 0x75, 0xff, 0xfe,
+        0xa0, 0x0f, 0xf4, 0x00, 0x00, 0x08, 0x00, 0x00, 0x03, 0x00, 0x80, 0x44,
+        0x00, 0x80, 0x84, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x81, 0x01,
+        0x02, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x01, 0x01,
+        0x04, 0x0f, 0xf0, 0x80, 0x01, 0x01, 0x00, 0x00, 0x03, 0x02, 0x02, 0x08,
+    };
+    static const uint8_t filler[] = {0, 0, 1, 0x0c, 0xff, 0x80};
+    static const uint8_t malformed[] = {0, 0, 1, 0x67, 0x80, 0, 0, 0, 1};
+    enum { GUARD = 0xa5, MAX_SPARE = 8 };
+    uint8_t storage[2 * sizeof(slice) + sizeof(filler) + MAX_SPARE + 2];
+    uint32_t src_len = 2 * sizeof(slice) + sizeof(filler);
+    uint32_t expected_len = 2 * sizeof(patched) + sizeof(filler);
+    /* Two slices with an intervening non-VCL NAL; exercise both tail moves
+     * with every spare capacity and unaligned starting addresses. */
+    for (uint32_t offset = 0; offset <= 1; offset++) {
+        uint8_t *data = storage + offset;
+        for (uint32_t spare = 0; spare <= MAX_SPARE; spare++) {
+            uint32_t capacity = src_len + spare;
+            memset(storage, GUARD, sizeof(storage));
+            memcpy(data, slice, sizeof(slice));
+            memcpy(data + sizeof(slice), filler, sizeof(filler));
+            memcpy(data + sizeof(slice) + sizeof(filler), slice, sizeof(slice));
+            uint32_t dst_len = UINT32_MAX;
+            esp_h264_err_t ret = esp_h264_gray_patch_frame(data, src_len, capacity, &dst_len);
+            if (capacity < expected_len) {
+                TEST_ASSERT_EQUAL(ESP_H264_ERR_OVERFLOW, ret);
+                TEST_ASSERT_EQUAL_UINT32(0, dst_len);
+            } else {
+                TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, ret);
+                TEST_ASSERT_EQUAL_UINT32(expected_len, dst_len);
+                TEST_ASSERT_EQUAL_MEMORY(patched, data, sizeof(patched));
+                TEST_ASSERT_EQUAL_MEMORY(filler, data + sizeof(patched), sizeof(filler));
+                TEST_ASSERT_EQUAL_MEMORY(patched, data + sizeof(patched) + sizeof(filler), sizeof(patched));
+            }
+            TEST_ASSERT_EQUAL_HEX8(GUARD, data[capacity]);
+            if (offset) {
+                TEST_ASSERT_EQUAL_HEX8(GUARD, storage[0]);
+            }
+        }
+    }
+    uint32_t dst_len = UINT32_MAX;
+    memcpy(storage, malformed, sizeof(malformed));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_FAIL, esp_h264_gray_patch_frame(storage, sizeof(malformed), sizeof(malformed), &dst_len));
+    TEST_ASSERT_EQUAL_UINT32(0, dst_len);
+    dst_len = UINT32_MAX;
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_ARG, esp_h264_gray_patch_frame(storage, sizeof(malformed), sizeof(malformed) - 1, &dst_len));
+    TEST_ASSERT_EQUAL_UINT32(0, dst_len);
+}
+
+typedef struct {
+    esp_h264_enc_param_hw_handle_t param;
+    SemaphoreHandle_t done;
+    bool ok;
+} mvm_concurrent_ctx_t;
+
+static void mvm_concurrent_task(void *arg)
+{
+    mvm_concurrent_ctx_t *ctx = arg;
+    esp_h264_enc_mv_cfg_t cfg = {.mv_fmt = ESP_H264_MVM_FMT_ALL};
+    ctx->ok = true;
+    for (unsigned i = 0; i < 1000; i++) {
+        esp_h264_enc_roi_cfg_t roi = {
+            .roi_mode = ESP_H264_ROI_MODE_DELTA_QP,
+            .none_roi_delta_qp = -2,
+        };
+        esp_h264_enc_roi_reg_t region = {.reg_idx = 7, .x = 1, .y = 1, .len_x = 1, .len_y = 1, .qp = -4};
+        esp_h264_enc_roi_reg_t roi_readback = {.reg_idx = 7};
+        if (esp_h264_enc_hw_cfg_roi(ctx->param, roi) != ESP_H264_ERR_OK ||
+                esp_h264_enc_hw_set_roi_region(ctx->param, region) != ESP_H264_ERR_OK ||
+                esp_h264_enc_hw_get_roi_region(ctx->param, &roi_readback) != ESP_H264_ERR_OK ||
+                roi_readback.qp != region.qp || roi_readback.len_x != region.len_x ||
+                roi_readback.len_y != region.len_y) {
+            ctx->ok = false;
+            break;
+        }
+        roi.roi_mode = ESP_H264_ROI_MODE_DISABLE;
+        if (esp_h264_enc_hw_cfg_roi(ctx->param, roi) != ESP_H264_ERR_OK ||
+                esp_h264_enc_hw_get_roi_region(ctx->param, &roi_readback) != ESP_H264_ERR_OK ||
+                roi_readback.len_x != 0 || roi_readback.len_y != 0) {
+            ctx->ok = false;
+            break;
+        }
+        cfg.mv_mode = i & 1 ? ESP_H264_MVM_MODE_P16X16 : ESP_H264_MVM_MODE_DISABLE;
+        esp_h264_enc_mv_cfg_t readback = {0};
+        if (esp_h264_enc_hw_cfg_mv(ctx->param, cfg) != ESP_H264_ERR_OK ||
+                esp_h264_enc_hw_get_mv_cfg_info(ctx->param, &readback) != ESP_H264_ERR_OK ||
+                readback.mv_mode != cfg.mv_mode) {
+            ctx->ok = false;
+            break;
+        }
+    }
+    xSemaphoreGive(ctx->done);
+    vTaskDelete(NULL);
+}
+
+TEST_CASE("hw_dual_mvm_roi_concurrent_config_test", "[esp_h264]")
+{
+    esp_h264_enc_cfg_hw_t stream_cfg = {
+        .pic_type = ESP_H264_RAW_FMT_O_UYY_E_VYY,
+        .gop = 4,
+        .fps = 30,
+        .res = {.width = 128, .height = 128},
+        .rc = {.bitrate = 128 * 128 * 3, .qp_min = 26, .qp_max = 26},
+    };
+    esp_h264_enc_cfg_dual_hw_t cfg = {.cfg0 = stream_cfg, .cfg1 = stream_cfg};
+    esp_h264_enc_dual_handle_t enc = NULL;
+    mvm_concurrent_ctx_t ctx[2] = {0};
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_hw_new(&cfg, &enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_open(enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_hw_get_param_hd0(enc, &ctx[0].param));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_hw_get_param_hd1(enc, &ctx[1].param));
+    for (int i = 0; i < 2; i++) {
+        ctx[i].done = xSemaphoreCreateBinary();
+        TEST_ASSERT_NOT_NULL(ctx[i].done);
+    }
+    BaseType_t created[2] = {pdFAIL, pdFAIL};
+    for (int i = 0; i < 2; i++) {
+        created[i] = xTaskCreatePinnedToCore(mvm_concurrent_task, "mvm_cfg", 3072,
+                                             &ctx[i], 5, NULL, i % portNUM_PROCESSORS);
+    }
+    for (int i = 0; i < 2; i++) {
+        if (created[i] == pdPASS) {
+            xSemaphoreTake(ctx[i].done, portMAX_DELAY);
+        }
+        vSemaphoreDelete(ctx[i].done);
+    }
+    bool correct = created[0] == pdPASS && created[1] == pdPASS && ctx[0].ok && ctx[1].ok;
+    for (int i = 0; i < 2; i++) {
+        esp_h264_enc_mv_cfg_t readback = {0};
+        correct = correct && esp_h264_enc_hw_get_mv_cfg_info(ctx[i].param, &readback) == ESP_H264_ERR_OK
+                  && readback.mv_mode == ESP_H264_MVM_MODE_P16X16;
+    }
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_close(enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_del(enc));
+    TEST_ASSERT_TRUE(correct);
+}
+
 TEST_CASE("hw_rc_cumulative_error_saturation_test", "[esp_h264]")
 {
-    esp_h264_rc_hd_t rc_hd = esp_h264_enc_hw_rc_new(51, 0, 1000, 1, 1, 1);
-    TEST_ASSERT_NOT_NULL(rc_hd);
-
-    esp_h264_rc_end(rc_hd, UINT32_MAX, 25, 1);
-
     uint32_t rate;
     uint32_t pred_mad;
     uint8_t qp;
+
+    /* Moderate overshoot: ebits forces a minimum +1 QP step even when err_sum < 1. */
+    esp_h264_rc_hd_t rc_hd = esp_h264_enc_hw_rc_new(51, 0, 1000, 1, 1, 1);
+    TEST_ASSERT_NOT_NULL(rc_hd);
+    esp_h264_rc_end(rc_hd, 2000, 25, 1);
     esp_h264_rc_start(rc_hd, false, &rate, &pred_mad, &qp);
     TEST_ASSERT_EQUAL_UINT8(26, qp);
-
     esp_h264_enc_hw_rc_del(rc_hd);
+
+    /* Large overshoot (>2.5x average): target_frame_bits must clamp to 1 instead of underflowing. */
+    rc_hd = esp_h264_enc_hw_rc_new(51, 0, 1000, 1, 1, 1);
+    TEST_ASSERT_NOT_NULL(rc_hd);
+    esp_h264_rc_end(rc_hd, 10000, 25, 1);
+    esp_h264_rc_start(rc_hd, false, &rate, &pred_mad, &qp);
+    TEST_ASSERT_EQUAL_UINT8(27, qp);
+    TEST_ASSERT_EQUAL_UINT32(1, pred_mad);
+    TEST_ASSERT_EQUAL_UINT32(17, rate);
+    esp_h264_enc_hw_rc_del(rc_hd);
+
+    /* Extreme UINT32_MAX frame size: 4-frame sum must not wrap in 32-bit math; eqp saturates at +5. */
+    rc_hd = esp_h264_enc_hw_rc_new(51, 0, 1000, 1, 1, 1);
+    TEST_ASSERT_NOT_NULL(rc_hd);
+    esp_h264_rc_end(rc_hd, UINT32_MAX, 25, 1);
+    esp_h264_rc_start(rc_hd, false, &rate, &pred_mad, &qp);
+    TEST_ASSERT_EQUAL_UINT8(30, qp);
+    TEST_ASSERT_EQUAL_UINT32(1, pred_mad);
+    TEST_ASSERT_EQUAL_UINT32(17, rate);
+    esp_h264_enc_hw_rc_del(rc_hd);
+}
+
+TEST_CASE("hw_rc_register_range_test", "[esp_h264]")
+{
+    uint32_t rate, pred_mad;
+    uint8_t qp;
+    esp_h264_rc_hd_t rc = esp_h264_enc_hw_rc_new(35, 20, 20000000, 30, 5, 5);
+    TEST_ASSERT_NOT_NULL(rc);
+    esp_h264_rc_start(rc, false, &rate, &pred_mad, &qp);
+    TEST_ASSERT_EQUAL_UINT32(65535, rate);
+    TEST_ASSERT_TRUE(pred_mad >= 1 && pred_mad <= 4095);
+    TEST_ASSERT_TRUE(qp >= 20 && qp <= 35);
+    esp_h264_enc_hw_rc_del(rc);
 }
 
 #if CONFIG_SECURE_FLASH_ENC_ENABLED
@@ -604,8 +879,14 @@ TEST_CASE("hw_enc_error_test", "[esp_h264]")
     /* get_bitrate: bitrate is NULL  */
     TEST_ASSERT_EQUAL(ESP_H264_ERR_ARG, esp_h264_enc_get_bitrate(&param_hd->base, NULL));
 
+    /* ROI must start disabled after hw_new(), rejecting region config until enabled. */
+    esp_h264_enc_roi_cfg_t roi_cfg = { .roi_mode = ESP_H264_ROI_MODE_DELTA_QP };
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_hw_get_roi_cfg_info(param_hd, &roi_cfg));
+    TEST_ASSERT_EQUAL(ESP_H264_ROI_MODE_DISABLE, roi_cfg.roi_mode);
+    esp_h264_enc_roi_reg_t init_roi_reg = { .len_x = 1, .len_y = 1 };
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_ARG, esp_h264_enc_hw_set_roi_region(param_hd, init_roi_reg));
+
     /* cfg_roi: param_hd is NULL  */
-    esp_h264_enc_roi_cfg_t roi_cfg;
     TEST_ASSERT_EQUAL(ESP_H264_ERR_ARG, esp_h264_enc_hw_cfg_roi(NULL, roi_cfg));
 
     /* cfg_roi: mode is invalid */
@@ -881,6 +1162,24 @@ TEST_CASE("hw_enc_error_test", "[esp_h264]")
     TEST_ASSERT_EQUAL(ESP_H264_ERR_ARG, esp_h264_enc_dual_hw_get_param_hd1(enc_dual, NULL));
 
     TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_hw_get_param_hd1(enc_dual, &param_hd1));
+
+    /* Both channels must start with ROI and MVM disabled on every P4 revision. */
+    esp_h264_enc_param_hw_handle_t params[] = {param_hd0, param_hd1};
+    for (int stream = 0; stream < 2; ++stream) {
+        esp_h264_enc_roi_cfg_t roi = {0};
+        esp_h264_enc_mv_cfg_t mv = {0};
+        TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_hw_get_roi_cfg_info(params[stream], &roi));
+        TEST_ASSERT_EQUAL(ESP_H264_ROI_MODE_DISABLE, roi.roi_mode);
+        TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_hw_get_mv_cfg_info(params[stream], &mv));
+        TEST_ASSERT_EQUAL(ESP_H264_MVM_MODE_DISABLE, mv.mv_mode);
+        for (uint8_t idx = 0; idx < 8; ++idx) {
+            esp_h264_enc_roi_reg_t region = {.reg_idx = idx};
+            TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_hw_get_roi_region(params[stream], &region));
+            TEST_ASSERT_EQUAL_UINT8(0, region.len_x);
+            TEST_ASSERT_EQUAL_UINT8(0, region.len_y);
+            TEST_ASSERT_EQUAL(0, region.qp);
+        }
+    }
 
     /* enc is NULL */
     TEST_ASSERT_EQUAL(ESP_H264_ERR_ARG, esp_h264_enc_dual_open(NULL));
@@ -1321,6 +1620,87 @@ TEST_CASE("hw_enc_dual_process_one_overflow_forces_idr_test", "[esp_h264][proces
     TEST_ASSERT_NULL_MESSAGE(fail1, fail1);
 }
 
+TEST_CASE("hw_enc_dual_process_one_fatal_resets_pair_test", "[esp_h264][process_one]")
+{
+    esp_h264_enc_cfg_dual_hw_t cfg = { 0 };
+    cfg.cfg0.gop = 30;
+    cfg.cfg0.fps = 30;
+    cfg.cfg0.res.width = res_width;
+    cfg.cfg0.res.height = res_height;
+    cfg.cfg0.rc.bitrate = cfg.cfg0.res.width * cfg.cfg0.res.height * cfg.cfg0.fps / 20;
+    cfg.cfg0.rc.qp_min = 26;
+    cfg.cfg0.rc.qp_max = 26;
+    cfg.cfg0.pic_type = ESP_H264_RAW_FMT_O_UYY_E_VYY;
+    cfg.cfg1 = cfg.cfg0;
+    cfg.cfg1.res.width = res_width1;
+    cfg.cfg1.res.height = res_height1;
+    cfg.cfg1.rc.bitrate = cfg.cfg1.res.width * cfg.cfg1.res.height * cfg.cfg1.fps / 20;
+
+    esp_h264_enc_dual_handle_t enc = NULL;
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_hw_new(&cfg, &enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_open(enc));
+
+    uint32_t in_len0 = (uint32_t)((float)cfg.cfg0.res.width * cfg.cfg0.res.height * ESP_H264_GET_BPP_BY_PIC_TYPE(cfg.cfg0.pic_type));
+    uint32_t in_len1 = (uint32_t)((float)cfg.cfg1.res.width * cfg.cfg1.res.height * ESP_H264_GET_BPP_BY_PIC_TYPE(cfg.cfg1.pic_type));
+    uint32_t full0_len = 0;
+    uint32_t full1_len = 0;
+    uint32_t tiny_len = 0;
+    esp_h264_enc_in_frame_t in0 = { 0 };
+    esp_h264_enc_in_frame_t in1 = { 0 };
+    esp_h264_enc_out_frame_t out0 = { 0 };
+    esp_h264_enc_out_frame_t out1 = { 0 };
+    in0.raw_data.buffer = esp_h264_aligned_calloc(16, 1, in_len0, &in_len0, ESP_H264_MEM_INTERNAL_DMA);
+    in1.raw_data.buffer = esp_h264_aligned_calloc(16, 1, in_len1, &in_len1, ESP_H264_MEM_INTERNAL_DMA);
+    uint8_t *full0 = esp_h264_aligned_calloc(16, 1, in_len0, &full0_len, ESP_H264_MEM_INTERNAL_DMA);
+    uint8_t *full1 = esp_h264_aligned_calloc(16, 1, in_len1, &full1_len, ESP_H264_MEM_INTERNAL_DMA);
+    uint8_t *tiny = esp_h264_aligned_calloc(16, 1, 16, &tiny_len, ESP_H264_MEM_INTERNAL_DMA);
+    TEST_ASSERT_NOT_NULL(in0.raw_data.buffer);
+    TEST_ASSERT_NOT_NULL(in1.raw_data.buffer);
+    TEST_ASSERT_NOT_NULL(full0);
+    TEST_ASSERT_NOT_NULL(full1);
+    TEST_ASSERT_NOT_NULL(tiny);
+    in0.raw_data.len = in_len0;
+    in1.raw_data.len = in_len1;
+    memset(in0.raw_data.buffer, 0x5A, in_len0);
+    memset(in1.raw_data.buffer, 0xA5, in_len1);
+
+    /* Pair 0: both streams encode IDR normally. */
+    out0.raw_data.buffer = full0;
+    out0.raw_data.len = full0_len;
+    out1.raw_data.buffer = full1;
+    out1.raw_data.len = full1_len;
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_process_one(enc, 0, &in0, &out0));
+    TEST_ASSERT_EQUAL(ESP_H264_FRAME_TYPE_IDR, out0.frame_type);
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_process_one(enc, 1, &in1, &out1));
+    TEST_ASSERT_EQUAL(ESP_H264_FRAME_TYPE_IDR, out1.frame_type);
+
+    /* Pair 1: stream 0 fails before HW start with a 4-byte output buffer (ESP_H264_ERR_MEM).
+     * That aborts the pair and resets the next expected index to 0 as IDR. */
+    out0.raw_data.buffer = tiny;
+    out0.raw_data.len = 4;
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_MEM, esp_h264_enc_dual_process_one(enc, 0, &in0, &out0));
+    TEST_ASSERT_EQUAL_UINT32(0, out0.length);
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_ARG, esp_h264_enc_dual_process_one(enc, 1, &in1, &out1));
+
+    /* Pair 2: restarts cleanly from stream 0 IDR on both streams. */
+    out0.raw_data.buffer = full0;
+    out0.raw_data.len = full0_len;
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_process_one(enc, 0, &in0, &out0));
+    TEST_ASSERT_EQUAL(ESP_H264_FRAME_TYPE_IDR, out0.frame_type);
+    TEST_ASSERT_GREATER_THAN(0, out0.length);
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_process_one(enc, 1, &in1, &out1));
+    TEST_ASSERT_EQUAL(ESP_H264_FRAME_TYPE_IDR, out1.frame_type);
+    TEST_ASSERT_GREATER_THAN(0, out1.length);
+
+    esp_h264_free(in0.raw_data.buffer);
+    esp_h264_free(in1.raw_data.buffer);
+    esp_h264_free(full0);
+    esp_h264_free(full1);
+    esp_h264_free(tiny);
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_close(enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_del(enc));
+}
+
 /* Round-trip test: feed every HW-encoded frame straight into the independent SW (tinyh264)
  * decoder. This is the strongest available check that the HW encoder produces a
  * spec-compliant bitstream (correct SPS/PPS, level_idc, slice headers, AUD, etc.), since
@@ -1413,6 +1793,660 @@ TEST_CASE("hw_enc_sw_dec_roundtrip_test", "[esp_h264]")
     TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_close(dec));
     TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_del(dec));
 }
+
+#if CONFIG_ESP_REV_MIN_FULL >= 300
+static void gray_roundtrip(bool adaptive)
+{
+    const uint16_t width = 128;
+    const uint16_t height = 128;
+    const uint32_t y_size = (uint32_t)width * height;
+    const uint32_t chroma_size = y_size >> 2;
+    esp_h264_enc_cfg_hw_t enc_cfg = {
+        .pic_type = ESP_H264_RAW_FMT_GREY,
+        .gop = 4,
+        .fps = 30,
+        .res = {
+            .width = width,
+            .height = height,
+        },
+        .rc = {
+            .bitrate = width * height * 30 / 10,
+            .qp_min = adaptive ? 20 : 26,
+            .qp_max = adaptive ? 35 : 26,
+        },
+    };
+    esp_h264_enc_handle_t enc = NULL;
+    esp_h264_dec_handle_t dec = NULL;
+    esp_h264_enc_in_frame_t in_frame = {0};
+    esp_h264_enc_out_frame_t out_frame = {0};
+    uint32_t in_len = y_size;
+    uint32_t out_len = y_size;
+
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_hw_new(&enc_cfg, &enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_open(enc));
+    esp_h264_dec_cfg_sw_t dec_cfg = {
+        .pic_type = ESP_H264_RAW_FMT_I420,
+    };
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_sw_new(&dec_cfg, &dec));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_open(dec));
+
+    in_frame.raw_data.buffer = esp_h264_aligned_calloc(16, 1, in_len, &in_len,
+                               ESP_H264_MEM_INTERNAL_DMA);
+    out_frame.raw_data.buffer = esp_h264_aligned_calloc(16, 1, out_len, &out_len,
+                                ESP_H264_MEM_INTERNAL_DMA);
+    TEST_ASSERT_NOT_NULL(in_frame.raw_data.buffer);
+    TEST_ASSERT_NOT_NULL(out_frame.raw_data.buffer);
+    in_frame.raw_data.len = in_len;
+    out_frame.raw_data.len = out_len;
+
+    esp_h264_enc_param_hw_handle_t param = NULL;
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_hw_get_param_hd(enc, &param));
+    for (uint32_t frame = 0; frame < (adaptive ? 20u : 7u); ++frame) {
+        if (adaptive && frame == 4) {
+            TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_set_fps(&param->base, 24));
+            TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_set_bitrate(&param->base, 200000));
+            uint8_t fps = 0;
+            uint32_t bitrate = 0;
+            TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_get_fps(&param->base, &fps));
+            TEST_ASSERT_EQUAL_UINT8(24, fps);
+            TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_get_bitrate(&param->base, &bitrate));
+            TEST_ASSERT_EQUAL_UINT32(200000, bitrate);
+        }
+        if (frame == 5 || frame == 6) {
+            memset(in_frame.raw_data.buffer, frame == 5 ? 16 : 235, y_size);
+        } else {
+            for (uint32_t y = 0; y < height; ++y) {
+                for (uint32_t x = 0; x < width; ++x) {
+                    in_frame.raw_data.buffer[y * width + x] =
+                        (uint8_t)(16 + ((x * 3 + y * 5 + frame * 7) % 220));
+                }
+            }
+        }
+        TEST_ASSERT_EQUAL(ESP_H264_ERR_OK,
+                          esp_h264_enc_process(enc, &in_frame, &out_frame));
+        size_t bad_off = 0;
+        TEST_ASSERT_FALSE(esp_h264_test_annexb_has_forbidden_sequence(
+                              out_frame.raw_data.buffer, out_frame.length, &bad_off));
+
+        esp_h264_dec_in_frame_t dec_in = {
+            .raw_data = {
+                .buffer = out_frame.raw_data.buffer,
+                .len = out_frame.length,
+            },
+        };
+        bool decoded = false;
+        while (dec_in.raw_data.len > 0) {
+            esp_h264_dec_out_frame_t dec_out = {0};
+            TEST_ASSERT_EQUAL(ESP_H264_ERR_OK,
+                              esp_h264_dec_process(dec, &dec_in, &dec_out));
+            TEST_ASSERT_GREATER_THAN(0, dec_in.consume);
+            dec_in.raw_data.buffer += dec_in.consume;
+            dec_in.raw_data.len -= dec_in.consume;
+            if (dec_out.out_size > 0) {
+                decoded = true;
+                TEST_ASSERT_EQUAL(y_size + 2 * chroma_size, dec_out.out_size);
+                uint32_t y_sad = 0;
+                for (uint32_t i = 0; i < y_size; ++i) {
+                    int diff = (int)dec_out.outbuf[i] - (int)in_frame.raw_data.buffer[i];
+                    y_sad += (uint32_t)abs(diff);
+                }
+                TEST_ASSERT_LESS_OR_EQUAL(y_size * (adaptive ? 20 : 12), y_sad);
+                for (uint32_t i = y_size; i < y_size + 2 * chroma_size; ++i) {
+                    TEST_ASSERT_EQUAL_UINT8(128, dec_out.outbuf[i]);
+                }
+            }
+        }
+        TEST_ASSERT_TRUE(decoded);
+    }
+
+    esp_h264_free(in_frame.raw_data.buffer);
+    esp_h264_free(out_frame.raw_data.buffer);
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_close(enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_del(enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_close(dec));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_del(dec));
+}
+
+TEST_CASE("hw_gray_sw_dec_neutral_chroma_test", "[esp_h264][gray]")
+{
+    gray_roundtrip(false);
+}
+
+TEST_CASE("hw_gray_adaptive_rc_roundtrip_test", "[esp_h264][gray]")
+{
+    gray_roundtrip(true);
+}
+
+/* Decode each access unit independently of the frame-size/performance counters.
+ * A successful encoder return is not sufficient: every U and V sample must
+ * be neutral, and exactly one complete picture must reach the decoder. */
+static void gray_check_decoded_frame(esp_h264_dec_handle_t dec, const esp_h264_enc_out_frame_t *out,
+                                     const uint8_t *y_input, uint32_t y_size, uint32_t max_mae)
+{
+    TEST_ASSERT_GREATER_THAN(0, out->length);
+    TEST_ASSERT_LESS_OR_EQUAL(out->raw_data.len, out->length);
+    size_t bad_off = 0;
+    TEST_ASSERT_FALSE(esp_h264_test_annexb_has_forbidden_sequence(out->raw_data.buffer, out->length, &bad_off));
+    esp_h264_dec_in_frame_t in = {
+        .raw_data = {.buffer = out->raw_data.buffer, .len = out->length},
+    };
+    unsigned decoded = 0;
+    while (in.raw_data.len > 0) {
+        esp_h264_dec_out_frame_t pic = {0};
+        TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_process(dec, &in, &pic));
+        TEST_ASSERT_GREATER_THAN(0, in.consume);
+        TEST_ASSERT_LESS_OR_EQUAL(in.raw_data.len, in.consume);
+        in.raw_data.buffer += in.consume;
+        in.raw_data.len -= in.consume;
+        if (pic.out_size == 0) {
+            continue;
+        }
+        TEST_ASSERT_EQUAL_UINT32(y_size + y_size / 2, pic.out_size);
+        TEST_ASSERT_NOT_NULL(pic.outbuf);
+        uint32_t sad = 0;
+        for (uint32_t i = 0; i < y_size; i++) {
+            sad += abs((int)pic.outbuf[i] - y_input[i]);
+        }
+        TEST_ASSERT_LESS_OR_EQUAL_UINT32(y_size * max_mae, sad);
+        for (uint32_t i = y_size; i < pic.out_size; i++) {
+            if (pic.outbuf[i] != 128) {
+                printf("GREY chroma mismatch: sample=%u plane=%c value=%u\n",
+                       (unsigned)(i - y_size), i < y_size + y_size / 4 ? 'U' : 'V', pic.outbuf[i]);
+                TEST_ASSERT_EQUAL_UINT8(128, pic.outbuf[i]);
+            }
+        }
+        decoded++;
+    }
+    TEST_ASSERT_EQUAL_UINT32(1, decoded);
+}
+
+typedef struct {
+    uint16_t width;
+    uint16_t height;
+    uint8_t qp;
+    uint8_t gop;
+    uint32_t in_caps;
+    uint32_t out_caps;
+    bool export_stream;
+} gray_matrix_case_t;
+
+static uint32_t gray_fill_pattern(uint8_t *data, uint16_t width, uint16_t height, unsigned frame)
+{
+    uint32_t size = (uint32_t)width * height;
+    switch (frame % 5) {
+    case 0:
+        /* Smooth moving image with both low and high luma values. */
+        for (uint32_t y = 0; y < height; y++) {
+            for (uint32_t x = 0; x < width; x++) {
+                data[y * width + x] = (uint8_t)(16 + (x * 3 + y * 5 + frame * 7) % 220);
+            }
+        }
+        return 40;
+    case 1:
+        memset(data, 16, size);
+        return 12;
+    case 2:
+        memset(data, 235, size);
+        return 12;
+    case 3:
+        /* High-contrast spatial structure and an abrupt scene change. */
+        for (uint32_t y = 0; y < height; y++) {
+            for (uint32_t x = 0; x < width; x++) {
+                data[y * width + x] = ((x / 8 + y / 8 + frame) & 1) ? 235 : 16;
+            }
+        }
+        return 70;
+    default: {
+        /* Deterministic noise; use high PRNG bits rather than the short
+         * repeating low-byte sequence of a linear congruential generator. */
+        uint32_t noise = 0x12345678u ^ frame;
+        for (uint32_t i = 0; i < size; i++) {
+            noise = noise * 1664525u + 1013904223u;
+            data[i] = (uint8_t)(noise >> 24);
+        }
+        return 80;
+    }
+    }
+}
+
+static void gray_matrix_roundtrip(const gray_matrix_case_t *tc)
+{
+    const uint32_t y_size = (uint32_t)tc->width * tc->height;
+    /* Run both flat extremes, structured and noisy pictures, plus at least
+     * one repeated IDR boundary (GOP=1 included). */
+    const unsigned frames = tc->gop < 5 ? 5 : tc->gop + 1;
+    esp_h264_enc_cfg_hw_t cfg = {
+        .pic_type = ESP_H264_RAW_FMT_GREY,
+        .gop = tc->gop,
+        .fps = 30,
+        .res = {.width = tc->width, .height = tc->height},
+        .rc = {.bitrate = 4 * 1000 * 1000, .qp_min = tc->qp, .qp_max = tc->qp},
+    };
+    esp_h264_enc_handle_t enc = NULL;
+    esp_h264_dec_handle_t dec = NULL;
+    esp_h264_enc_in_frame_t in = {0};
+    esp_h264_enc_out_frame_t out = {0};
+    uint32_t in_len = y_size;
+    /* Allow worst-case noise and emulation-prevention growth (particularly
+     * at low QP), plus room for the headers. */
+    uint32_t out_len = y_size * 2 + 1024;
+    printf("GREY roundtrip %ux%u QP=%u GOP=%u in_caps=0x%x out_caps=0x%x\n",
+           tc->width, tc->height, tc->qp, tc->gop, (unsigned)tc->in_caps, (unsigned)tc->out_caps);
+    in.raw_data.buffer = esp_h264_aligned_malloc(16, 1, in_len, &in_len, tc->in_caps);
+    out.raw_data.buffer = esp_h264_aligned_malloc(16, 1, out_len, &out_len, tc->out_caps);
+    TEST_ASSERT_NOT_NULL(in.raw_data.buffer);
+    TEST_ASSERT_NOT_NULL(out.raw_data.buffer);
+    in.raw_data.len = in_len;
+    out.raw_data.len = out_len;
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_hw_new(&cfg, &enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_open(enc));
+    esp_h264_dec_cfg_sw_t dec_cfg = {.pic_type = ESP_H264_RAW_FMT_I420};
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_sw_new(&dec_cfg, &dec));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_open(dec));
+    if (tc->export_stream) {
+        printf("GRAY_STREAM_BEGIN %u %u %u\n", tc->width, tc->height, frames);
+    }
+    for (unsigned frame = 0; frame < frames; frame++) {
+        printf("GREY frame %u\n", frame);
+        uint32_t max_mae = gray_fill_pattern(in.raw_data.buffer, tc->width, tc->height, frame);
+        /* Deliberately dirty the output cache before DMA writes. The decoder
+         * consumes the same buffer after the CPU bitstream patch. */
+        memset(out.raw_data.buffer, 0xa5, out_len);
+        TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_process(enc, &in, &out));
+        TEST_ASSERT_EQUAL(frame % tc->gop == 0 ? ESP_H264_FRAME_TYPE_IDR : ESP_H264_FRAME_TYPE_P, out.frame_type);
+        TEST_ASSERT_GREATER_THAN(0, out.length);
+        TEST_ASSERT_LESS_OR_EQUAL(out.raw_data.len, out.length);
+        if (tc->export_stream) {
+            /* Bounded lines allow USB/UART logs to be reconstructed without
+             * any board filesystem or binary-mode serial dependency. */
+            for (uint32_t i = 0; i < out.length;) {
+                char line[2 * 48 + 1];
+                uint32_t chunk = out.length - i;
+                if (chunk > 48) {
+                    chunk = 48;
+                }
+                static const char hex[] = "0123456789abcdef";
+                for (uint32_t j = 0; j < chunk; j++) {
+                    uint8_t byte = out.raw_data.buffer[i + j];
+                    line[2 * j] = hex[byte >> 4];
+                    line[2 * j + 1] = hex[byte & 15];
+                }
+                line[2 * chunk] = 0;
+                printf("GRAY_STREAM_HEX %s\n", line);
+                i += chunk;
+            }
+        }
+        gray_check_decoded_frame(dec, &out, in.raw_data.buffer, y_size, max_mae);
+    }
+    if (tc->export_stream) {
+        printf("GRAY_STREAM_END\n");
+    }
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_close(dec));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_del(dec));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_close(enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_del(enc));
+    esp_h264_free(in.raw_data.buffer);
+    esp_h264_free(out.raw_data.buffer);
+}
+
+TEST_CASE("hw_gray_roundtrip_qp_gop_cache_matrix_test", "[esp_h264][gray]")
+{
+    const gray_matrix_case_t cases[] = {
+        {128, 128, 18, 1, ESP_H264_MEM_INTERNAL_DMA, ESP_H264_MEM_INTERNAL_DMA, false},
+        {128, 128, 26, 4, ESP_H264_MEM_INTERNAL_DMA, ESP_H264_MEM_SPIRAM, false},
+        {128, 128, 40, 8, ESP_H264_MEM_SPIRAM, ESP_H264_MEM_INTERNAL_DMA, false},
+        {128, 128, 51, 4, ESP_H264_MEM_SPIRAM, ESP_H264_MEM_SPIRAM, false},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        gray_matrix_roundtrip(&cases[i]);
+    }
+}
+
+TEST_CASE("hw_gray_1080p_neutral_chroma_roundtrip_test", "[esp_h264][gray]")
+{
+    /* Coded MB-aligned 1080p size, separate from the unmodified performance test. */
+    const gray_matrix_case_t tc = {1920, 1088, 26, 4, ESP_H264_MEM_SPIRAM, ESP_H264_MEM_SPIRAM, false};
+    gray_matrix_roundtrip(&tc);
+}
+
+#ifndef IDF_CI_BUILD
+/* The independent FFmpeg verifier is a local host tool. Keep its serial
+ * export out of the CI firmware and out of local run-all selections. */
+TEST_CASE("hw_gray_ffmpeg_export_test", "[esp_h264][gray_export][ignore]")
+{
+    const gray_matrix_case_t tc = {128, 128, 26, 4, ESP_H264_MEM_SPIRAM, ESP_H264_MEM_SPIRAM, true};
+    gray_matrix_roundtrip(&tc);
+}
+#endif
+
+static void gray_dual_roundtrip(bool one, int color_stream)
+{
+    const uint16_t width = 128;
+    const uint16_t height = 128;
+    const uint32_t y_size = (uint32_t)width * height;
+    const uint32_t chroma_size = y_size >> 2;
+    esp_h264_enc_cfg_hw_t stream_cfg = {
+        .pic_type = ESP_H264_RAW_FMT_GREY,
+        .gop = 4,
+        .fps = 30,
+        .res = {
+            .width = width,
+            .height = height,
+        },
+        .rc = {
+            .bitrate = width * height * 30 / 10,
+            .qp_min = 26,
+            .qp_max = 26,
+        },
+    };
+    esp_h264_enc_cfg_dual_hw_t enc_cfg = {
+        .cfg0 = stream_cfg,
+        .cfg1 = stream_cfg,
+    };
+    if (color_stream == 0) {
+        enc_cfg.cfg0.pic_type = ESP_H264_RAW_FMT_O_UYY_E_VYY;
+    } else if (color_stream == 1) {
+        enc_cfg.cfg1.pic_type = ESP_H264_RAW_FMT_O_UYY_E_VYY;
+    }
+    esp_h264_enc_dual_handle_t enc = NULL;
+    esp_h264_dec_handle_t dec[2] = {NULL, NULL};
+    esp_h264_enc_in_frame_t in_frame[2] = {0};
+    esp_h264_enc_out_frame_t out_frame[2] = {0};
+    esp_h264_enc_in_frame_t *in_ptr[2] = {&in_frame[0], &in_frame[1]};
+    esp_h264_enc_out_frame_t *out_ptr[2] = {&out_frame[0], &out_frame[1]};
+
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_hw_new(&enc_cfg, &enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_open(enc));
+    esp_h264_dec_cfg_sw_t dec_cfg = {
+        .pic_type = ESP_H264_RAW_FMT_I420,
+    };
+    for (int stream = 0; stream < 2; ++stream) {
+        TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_sw_new(&dec_cfg, &dec[stream]));
+        TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_open(dec[stream]));
+        uint32_t in_len = stream == color_stream ? y_size + chroma_size * 2 : y_size;
+        uint32_t out_len = y_size;
+        in_frame[stream].raw_data.buffer = esp_h264_aligned_calloc(16, 1, in_len, &in_len,
+                                           ESP_H264_MEM_INTERNAL_DMA);
+        out_frame[stream].raw_data.buffer = esp_h264_aligned_calloc(16, 1, out_len, &out_len,
+                                            ESP_H264_MEM_INTERNAL_DMA);
+        TEST_ASSERT_NOT_NULL(in_frame[stream].raw_data.buffer);
+        TEST_ASSERT_NOT_NULL(out_frame[stream].raw_data.buffer);
+        in_frame[stream].raw_data.len = in_len;
+        out_frame[stream].raw_data.len = out_len;
+    }
+
+    for (uint32_t frame = 0; frame < 5; ++frame) {
+        for (int stream = 0; stream < 2; ++stream) {
+            if (stream == color_stream) {
+                /* Packed O_UYY_E_VYY: odd rows carry U, even rows V.
+                 * Non-neutral chroma catches accidentally patching the color stream. */
+                uint8_t *packed = in_frame[stream].raw_data.buffer;
+                for (uint32_t y = 0; y < height; y++) {
+                    uint8_t c = (y & 1) ? 192 : 64;
+                    for (uint32_t x = 0; x < width; x += 2) {
+                        *packed++ = c;
+                        *packed++ = 128;
+                        *packed++ = 128;
+                    }
+                }
+                continue;
+            }
+            for (uint32_t y = 0; y < height; ++y) {
+                for (uint32_t x = 0; x < width; ++x) {
+                    in_frame[stream].raw_data.buffer[y * width + x] =
+                        (uint8_t)(16 + ((x * 3 + y * 5 + frame * 7 + stream * 11) % 220));
+                }
+            }
+        }
+        if (one) {
+            TEST_ASSERT_EQUAL(ESP_H264_ERR_ARG, esp_h264_enc_dual_process_one(enc, 1, in_ptr[1], out_ptr[1]));
+            for (int stream = 0; stream < 2; ++stream) {
+                TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_process_one(enc, stream, in_ptr[stream], out_ptr[stream]));
+            }
+        } else {
+            TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_process(enc, in_ptr, out_ptr));
+        }
+        for (int stream = 0; stream < 2; ++stream) {
+            TEST_ASSERT_EQUAL(frame % stream_cfg.gop == 0 ? ESP_H264_FRAME_TYPE_IDR : ESP_H264_FRAME_TYPE_P,
+                              out_frame[stream].frame_type);
+            esp_h264_dec_in_frame_t dec_in = {
+                .raw_data = {
+                    .buffer = out_frame[stream].raw_data.buffer,
+                    .len = out_frame[stream].length,
+                },
+            };
+            bool decoded = false;
+            while (dec_in.raw_data.len > 0) {
+                esp_h264_dec_out_frame_t dec_out = {0};
+                TEST_ASSERT_EQUAL(ESP_H264_ERR_OK,
+                                  esp_h264_dec_process(dec[stream], &dec_in, &dec_out));
+                TEST_ASSERT_GREATER_THAN(0, dec_in.consume);
+                dec_in.raw_data.buffer += dec_in.consume;
+                dec_in.raw_data.len -= dec_in.consume;
+                if (dec_out.out_size > 0) {
+                    decoded = true;
+                    TEST_ASSERT_EQUAL(y_size + 2 * chroma_size, dec_out.out_size);
+                    uint32_t y_sad = 0;
+                    for (uint32_t i = 0; i < y_size; ++i) {
+                        int expected = stream == color_stream ? 128 : in_frame[stream].raw_data.buffer[i];
+                        int diff = (int)dec_out.outbuf[i] - expected;
+                        y_sad += (uint32_t)abs(diff);
+                    }
+                    TEST_ASSERT_LESS_OR_EQUAL(y_size * 12, y_sad);
+                    for (uint32_t i = y_size; i < y_size + 2 * chroma_size; ++i) {
+                        if (stream == color_stream) {
+                            int expected = i < y_size + chroma_size ? 64 : 192;
+                            TEST_ASSERT_LESS_OR_EQUAL(12, abs((int)dec_out.outbuf[i] - expected));
+                        } else {
+                            TEST_ASSERT_EQUAL_UINT8(128, dec_out.outbuf[i]);
+                        }
+                    }
+                }
+            }
+            TEST_ASSERT_TRUE(decoded);
+        }
+    }
+
+    for (int stream = 0; stream < 2; ++stream) {
+        esp_h264_free(in_frame[stream].raw_data.buffer);
+        esp_h264_free(out_frame[stream].raw_data.buffer);
+        TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_close(dec[stream]));
+        TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_del(dec[stream]));
+    }
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_close(enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_dual_del(enc));
+}
+
+TEST_CASE("hw_gray_dual_sw_dec_neutral_chroma_test", "[esp_h264][gray]")
+{
+    gray_dual_roundtrip(false, -1);
+    gray_dual_roundtrip(false, 0);
+    gray_dual_roundtrip(false, 1);
+}
+
+TEST_CASE("hw_gray_dual_process_one_mixed_formats_test", "[esp_h264][gray][process_one]")
+{
+    gray_dual_roundtrip(true, -1);
+    gray_dual_roundtrip(true, 0);
+    gray_dual_roundtrip(true, 1);
+}
+
+TEST_CASE("hw_gray_1080p_stream_patch_perf_test", "[esp_h264][gray][perf]")
+{
+    const uint16_t width = 1920;
+    const uint16_t height = 1088;
+    const uint32_t frame_size = (uint32_t)width * height;
+    const uint32_t frames = 30;
+    esp_h264_enc_cfg_hw_t cfg = {
+        .pic_type = ESP_H264_RAW_FMT_GREY,
+        .gop = 30,
+        .fps = 30,
+        .res = {
+            .width = width,
+            .height = height,
+        },
+        .rc = {
+            .bitrate = 4 * 1000 * 1000,
+            .qp_min = 26,
+            .qp_max = 26,
+        },
+    };
+    esp_h264_enc_handle_t enc = NULL;
+    esp_h264_enc_in_frame_t in_frame = {0};
+    esp_h264_enc_out_frame_t out_frame = {0};
+    uint32_t in_len = frame_size;
+    uint32_t out_len = frame_size;
+    uint32_t noise = 0x12345678;
+    int64_t total_us = 0;
+    int64_t max_us = 0;
+    int64_t idr_us = 0;
+    uint64_t total_bytes = 0;
+
+    in_frame.raw_data.buffer = esp_h264_aligned_malloc(16, 1, in_len, &in_len,
+                               ESP_H264_MEM_SPIRAM);
+    out_frame.raw_data.buffer = esp_h264_aligned_malloc(16, 1, out_len, &out_len,
+                                ESP_H264_MEM_SPIRAM);
+    TEST_ASSERT_NOT_NULL(in_frame.raw_data.buffer);
+    TEST_ASSERT_NOT_NULL(out_frame.raw_data.buffer);
+    in_frame.raw_data.len = in_len;
+    out_frame.raw_data.len = out_len;
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_hw_new(&cfg, &enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_open(enc));
+
+    for (uint32_t frame = 0; frame < frames; ++frame) {
+        for (uint32_t i = 0; i < frame_size; ++i) {
+            noise = noise * 1664525u + 1013904223u;
+            in_frame.raw_data.buffer[i] = (uint8_t)noise;
+        }
+        int64_t start = esp_timer_get_time();
+        TEST_ASSERT_EQUAL(ESP_H264_ERR_OK,
+                          esp_h264_enc_process(enc, &in_frame, &out_frame));
+        int64_t elapsed = esp_timer_get_time() - start;
+        if (frame == 0) {
+            idr_us = elapsed;
+        }
+        total_us += elapsed;
+        total_bytes += out_frame.length;
+        if (elapsed > max_us) {
+            max_us = elapsed;
+        }
+    }
+    printf("gray stream patch 1080p frames=%u avg_us=%d max_us=%d idr_us=%d fps_x100=%d avg_len=%u\n",
+           (unsigned)frames, (int)(total_us / frames), (int)max_us, (int)idr_us,
+           total_us > 0 ? (int)(frames * 100000000LL / total_us) : 0,
+           (unsigned)(total_bytes / frames));
+
+    total_us = 0;
+    max_us = 0;
+    idr_us = 0;
+    total_bytes = 0;
+    for (uint32_t frame = 0; frame < frames; ++frame) {
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < width; ++x) {
+                in_frame.raw_data.buffer[y * width + x] =
+                    (uint8_t)(16 + ((x * 3 + y * 5 + frame * 7) % 220));
+            }
+        }
+        int64_t start = esp_timer_get_time();
+        TEST_ASSERT_EQUAL(ESP_H264_ERR_OK,
+                          esp_h264_enc_process(enc, &in_frame, &out_frame));
+        int64_t elapsed = esp_timer_get_time() - start;
+        if (frame == 0) {
+            idr_us = elapsed;
+        }
+        total_us += elapsed;
+        total_bytes += out_frame.length;
+        if (elapsed > max_us) {
+            max_us = elapsed;
+        }
+    }
+    printf("gray gradient patch 1080p frames=%u avg_us=%d max_us=%d idr_us=%d fps_x100=%d avg_len=%u\n",
+           (unsigned)frames, (int)(total_us / frames), (int)max_us, (int)idr_us,
+           total_us > 0 ? (int)(frames * 100000000LL / total_us) : 0,
+           (unsigned)(total_bytes / frames));
+
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_close(enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_del(enc));
+    esp_h264_free(in_frame.raw_data.buffer);
+    esp_h264_free(out_frame.raw_data.buffer);
+}
+
+TEST_CASE("hw_gray_min_width_test", "[esp_h264][gray]")
+{
+    const uint16_t width = 80;
+    const uint16_t height = 80;
+    esp_h264_enc_cfg_hw_t cfg = {
+        .pic_type = ESP_H264_RAW_FMT_GREY,
+        .gop = 1,
+        .fps = 30,
+        .res = {
+            .width = width,
+            .height = height,
+        },
+        .rc = {
+            .bitrate = (uint32_t)width * height * 3,
+            .qp_min = 26,
+            .qp_max = 26,
+        },
+    };
+    esp_h264_enc_handle_t enc = NULL;
+    esp_h264_enc_in_frame_t in_frame = {0};
+    esp_h264_enc_out_frame_t out_frame = {0};
+    uint32_t in_len = (uint32_t)width * height;
+    uint32_t out_len = in_len;
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_hw_new(&cfg, &enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_open(enc));
+    in_frame.raw_data.buffer = esp_h264_aligned_calloc(16, 1, in_len, &in_len, ESP_H264_MEM_INTERNAL_DMA);
+    out_frame.raw_data.buffer = esp_h264_aligned_calloc(16, 1, out_len, &out_len, ESP_H264_MEM_INTERNAL_DMA);
+    TEST_ASSERT_NOT_NULL(in_frame.raw_data.buffer);
+    TEST_ASSERT_NOT_NULL(out_frame.raw_data.buffer);
+    in_frame.raw_data.len = in_len;
+    out_frame.raw_data.len = out_len;
+    memset(in_frame.raw_data.buffer, 128, (uint32_t)width * height);
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_process(enc, &in_frame, &out_frame));
+    size_t bad_off = 0;
+    TEST_ASSERT_FALSE(esp_h264_test_annexb_has_forbidden_sequence(
+                          out_frame.raw_data.buffer, out_frame.length, &bad_off));
+    esp_h264_free(in_frame.raw_data.buffer);
+    esp_h264_free(out_frame.raw_data.buffer);
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_close(enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_del(enc));
+}
+#else
+TEST_CASE("hw_gray_rejected_below_rev3_test", "[esp_h264][gray]")
+{
+    esp_h264_enc_cfg_hw_t cfg = {
+        .pic_type = ESP_H264_RAW_FMT_GREY,
+        .gop = 4,
+        .fps = 30,
+        .res = {
+            .width = 128,
+            .height = 128,
+        },
+        .rc = {
+            .bitrate = 128 * 128 * 3,
+            .qp_min = 26,
+            .qp_max = 26,
+        },
+    };
+    esp_h264_enc_handle_t enc = NULL;
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_ARG, esp_h264_enc_hw_new(&cfg, &enc));
+    TEST_ASSERT_NULL(enc);
+
+    /* Reject GREY on either channel before allocating or configuring HW. */
+    esp_h264_enc_cfg_dual_hw_t dual_cfg = {.cfg0 = cfg, .cfg1 = cfg};
+    esp_h264_enc_dual_handle_t dual = NULL;
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_ARG, esp_h264_enc_dual_hw_new(&dual_cfg, &dual));
+    TEST_ASSERT_NULL(dual);
+    dual_cfg.cfg0.pic_type = ESP_H264_RAW_FMT_O_UYY_E_VYY;
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_ARG, esp_h264_enc_dual_hw_new(&dual_cfg, &dual));
+    TEST_ASSERT_NULL(dual);
+    dual_cfg.cfg0.pic_type = ESP_H264_RAW_FMT_GREY;
+    dual_cfg.cfg1.pic_type = ESP_H264_RAW_FMT_O_UYY_E_VYY;
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_ARG, esp_h264_enc_dual_hw_new(&dual_cfg, &dual));
+    TEST_ASSERT_NULL(dual);
+}
+#endif
 
 /* Same round-trip idea as `hw_enc_sw_dec_roundtrip_test`, but swept across several
  * resolutions (min/typical/max-ish, all MB-aligned) and GOP sizes: for every combination,
@@ -2208,6 +3242,37 @@ TEST_CASE("sw_dec_corrupt_slice_header_recovery_test", "[esp_h264]")
     TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_del(enc));
     TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_close(dec));
     TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_dec_del(dec));
+}
+
+TEST_CASE("sw_enc_bitrate_update_test", "[esp_h264]")
+{
+    enum { INITIAL_BITRATE = 100000, HIGH_BITRATE = 300000, LOW_BITRATE = 80000 };
+    const esp_h264_enc_cfg_sw_t cfg = {
+        .pic_type = ESP_H264_RAW_FMT_I420,
+        .gop = 4,
+        .fps = 30,
+        .res = {.width = 64, .height = 64},
+        .rc = {.bitrate = INITIAL_BITRATE, .qp_min = 20, .qp_max = 30},
+    };
+    esp_h264_enc_handle_t enc = NULL;
+    esp_h264_enc_param_handle_t param = NULL;
+    uint32_t bitrate = 0;
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_sw_new(&cfg, &enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_open(enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_sw_get_param_hd(enc, &param));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_set_bitrate(param, HIGH_BITRATE));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_get_bitrate(param, &bitrate));
+    TEST_ASSERT_EQUAL_UINT32(HIGH_BITRATE, bitrate);
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_ARG, esp_h264_enc_set_bitrate(param, 0));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_ARG, esp_h264_enc_set_bitrate(param, cfg.fps - 1));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_ARG, esp_h264_enc_set_bitrate(param, UINT32_MAX));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_get_bitrate(param, &bitrate));
+    TEST_ASSERT_EQUAL_UINT32(HIGH_BITRATE, bitrate);
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_set_bitrate(param, LOW_BITRATE));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_get_bitrate(param, &bitrate));
+    TEST_ASSERT_EQUAL_UINT32(LOW_BITRATE, bitrate);
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_close(enc));
+    TEST_ASSERT_EQUAL(ESP_H264_ERR_OK, esp_h264_enc_del(enc));
 }
 
 TEST_CASE("sw_enc_set_get_param_single_thread_test", "[esp_h264]")

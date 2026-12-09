@@ -57,6 +57,7 @@ ESP_H264 is Espressif's lightweight H.264 encoder and decoder component, offerin
 | PPS                 | Supported PPS for all IDR frames                                    | Supported PPS for all IDR frames            |
 | unencoded data type | Supported ESP_H264_RAW_FMT_O_UYY_E_VYY/VUY/UYVY                     | Supported ESP_H264_RAW_FMT_YUYV             |
 |                     | Supported ESP_H264_RAW_FMT_BGR888/RGB565_LE                         | Supported ESP_H264_RAW_FMT_I420             |
+|                     | Supported ESP_H264_RAW_FMT_GREY on ESP32-P4 rev v3.0 and later      |                                             |
 | RC                  | Supported                                                           | Supported                                   |
 | de-blocking filter  | Supported                                                           | Supported                                   |
 | Single stream       | Supported                                                           | Supported                                   |

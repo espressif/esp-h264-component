@@ -87,6 +87,15 @@ esp_h264_err_t esp_h264_enc_hw_del_param(esp_h264_enc_param_hw_handle_t handle);
 esp_h264_err_t esp_h264_enc_hw_get_mutex(esp_h264_enc_param_hw_handle_t handle, esp_h264_mutex_t *out_mutex);
 
 /**
+ * @brief  Picture format stored with this parameter set
+ *
+ * @param[in]  handle  Hardware H.264 encoder parameter set handle
+ *
+ * @return Picture format from the configuration used to create the handle
+ */
+esp_h264_raw_format_t esp_h264_enc_hw_get_pic_type(esp_h264_enc_param_hw_handle_t handle);
+
+/**
  * @brief  Take and clear the pending force-IDR request
  *
  * @param[in]  handle  Hardware H.264 encoder parameter set handle

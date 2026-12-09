@@ -89,8 +89,10 @@ esp_h264_err_t esp_h264_enc_dual_process(esp_h264_enc_dual_handle_t enc, esp_h26
  *        Do not close from another thread while a process_one call is still
  *        waiting for the frame-done interrupt.
  *        Overflow on either stream of a pair forces the next pair to IDR on
- *        both streams. Do not retry only the overflowing stream: finish 0 then
- *        1, discard both coded frames of that pair, then continue.
+ *        both streams; keep 0 then 1 order for that pair, discard both coded
+ *        frames, then continue. Any other encode error (ESP_H264_ERR_MEM,
+ *        ESP_H264_ERR_TIMEOUT, ESP_H264_ERR_FAIL) aborts the current pair and
+ *        resets the next expected stream to index 0 as IDR.
  *
  * @param[in]      enc         Pointer to the H.264 dual encoder instance
  * @param[in]      encode_idx  Stream index. Must be 0, 1, 0, 1 in that order

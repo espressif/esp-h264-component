@@ -2,12 +2,20 @@
 
 ## Unreleased
 
+### Features
+
+- Added ESP32-P4 hardware encoding for `ESP_H264_RAW_FMT_GREY` on the single and dual encoders. IDR slices, and a P slice whose first macroblock is Intra, are patched so decoders reconstruct neutral chroma (`U=V=128`)
+
 ### Fixes
 
-- NAL writer stores a partial last byte and returns `ESP_H264_NAL_LEN_TOO_SMALL` when the buffer cannot hold the SPS, PPS, or slice header. A short output buffer no longer wraps the slice DMA length. Constrained Baseline SPS sets `direct_8x8_inference_flag`
-- Disabling ROI clears all 8 regions. Region QP readback sign-extends the 7-bit field
+- GREY chroma patch preserves emulation-prevention bytes, following NALs, and `rbsp_stop_one_bit` byte boundaries. It uses standard CAVLC `coeff_token` codes, parses `disable_deblocking_filter_idc` as `ue(v)`, and accounts for luma AC when locating Intra16x16 chroma DC in I and P slices
+- NAL writer stores all header bytes, including a partial slice byte, encodes `disable_deblocking_filter_idc` as `ue(v)`, and returns `ESP_H264_NAL_LEN_TOO_SMALL` when the SPS, PPS, or slice header does not fit. A short output buffer no longer wraps the slice DMA length. Constrained Baseline SPS sets `direct_8x8_inference_flag`
+- Hardware init leaves ROI disabled and clears MVM enable on both dual-stream channels. Disabling ROI clears all 8 regions, and region QP readback sign-extends the 7-bit field
+- Hardware rate control computes `target_frame_bits` in signed 64-bit math and 4-frame bit sums in 64-bit math, preventing unsigned underflow and 32-bit wraparound on large overshoots
+- Dual HW `process_one` aborts the pair and resets to stream 0 IDR on fatal or pre-start errors, preventing stream-index desync with the hardware
+- Hardware parameter updates lock `fps` and `bitrate` writes under the parameter mutex and zero-initialize the slice header alignment staging buffer
 - Light-sleep retention below revision 300 skips `pbyte`. The deblock-temp trigger is at least 3 macroblocks. Init failure returns `ESP_H264_ERR_FAIL`
-- Software `set_bitrate` raises max bitrate before a higher target. Odd width or height is rejected. RC and decoder allocation failure return `ESP_H264_ERR_MEM`
+- Software encoder parameter helpers check OpenH264 `GetOption`/`SetOption` status, `set_bitrate` raises max bitrate before a higher target and rejects invalid values, odd width or height is rejected, RC and decoder allocation failure return `ESP_H264_ERR_MEM`, and `dec_process` resets `out_frame->frame_type` on entry
 - Fixed possible hangup caused by read-modify-writes of `HP_SYS_CLKRST` registers without the RCC spinlock
   - ex. A concurrent AES or SHA update can be written back stale and hang those engines
 
