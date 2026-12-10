@@ -40,6 +40,7 @@ static esp_h264_err_t dec_process(esp_h264_dec_handle_t dec, esp_h264_dec_in_fra
 
     retCode = h264bsdDecode(sw_hd->dec_hd, in_frame->raw_data.buffer, (u32 *)&length, &pic, (u32 *)&sw_hd->width, (u32 *)&sw_hd->height);
     in_frame->consume = in_frame->raw_data.len - length;
+    out_frame->frame_type = ESP_H264_FRAME_TYPE_INVALID;
     out_frame->outbuf = NULL;
     out_frame->out_size = 0;
     sw_hd->out_len = sw_hd->width * sw_hd->height + (sw_hd->width * sw_hd->height >> 1);

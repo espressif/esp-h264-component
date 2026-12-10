@@ -48,7 +48,7 @@ ESP_H264 是乐鑫轻量级 H.264 编解码组件，提供硬件与软件两种�
 | Force IDR           | 支持，`esp_h264_enc_force_idr()`                                  | 不支持                                  |
 | SPS                 | 每个 IDR 均带 SPS                                                 | 每个 IDR 均带 SPS                       |
 | PPS                 | 每个 IDR 均带 PPS                                                 | 每个 IDR 均带 PPS                       |
-| 未编码数据类型      | O_UYY_E_VYY / VUY / UYVY / BGR888 / RGB565_LE                     | YUYV / I420                             |
+| 未编码数据类型      | O_UYY_E_VYY / VUY / UYVY / BGR888 / RGB565_LE / GREY（P4 rev ≥ 3.0） | YUYV / I420                             |
 | RC                  | 支持                                                              | 支持                                    |
 | de-blocking filter  | 支持                                                              | 支持                                    |
 | 单路流              | 支持                                                              | 支持                                    |

@@ -7,6 +7,11 @@
 #include "h264_hal.h"
 #include "h264_dma_hal.h"
 #include "esp_private/periph_ctrl.h"
+#include "freertos/FreeRTOS.h"
+
+/* Both stream handles have their own parameter mutex, but MVM uses one
+ * shared hardware register. Serialize its software reads and writes. */
+static portMUX_TYPE s_mvm_lock = portMUX_INITIALIZER_UNLOCKED;
 
 esp_h264_set_dev_t h264_hal_get_param_dev0(h264_hal_context_t *hal)
 {
@@ -68,33 +73,31 @@ void h264_hal_get_rc_bits_mad_qpsum(h264_hal_context_t *hal, uint32_t *enc_bits,
 void h264_hal_set_mv_mode(esp_h264_set_dev_t device, int8_t mv_mode, uint8_t mv_fmt)
 {
     h264_dev_t *dev = H264_LL_GET_HW();
-    bool ena = false;
-    if (mv_mode >= 0) {
-        ena = true;
-        h264_ll_set_mvm(dev, (uint8_t)mv_mode, mv_fmt);
+    portENTER_CRITICAL(&s_mvm_lock);
+    h264_mv_merge_config_reg_t cfg = {.val = dev->mv_merge_config.val};
+    bool ena = mv_mode >= 0;
+    if (ena) {
+        cfg.mv_merge_type = (uint8_t)mv_mode;
+        cfg.int_mv_out_en = mv_fmt;
     }
-    if ((uint32_t)device == (uint32_t)&dev->ctrl[0]) {
-        h264_ll_set_mvm_en0(dev, ena);
+    if (device == &dev->ctrl[0]) {
+        cfg.a_mv_merge_en = ena;
     } else {
-        h264_ll_set_mvm_en1(dev, ena);
+        cfg.b_mv_merge_en = ena;
     }
+    dev->mv_merge_config.val = cfg.val;
+    portEXIT_CRITICAL(&s_mvm_lock);
 }
 
 void h264_hal_get_mv_mode(esp_h264_set_dev_t device, int8_t *mv_mode, uint8_t *mv_fmt)
 {
     h264_dev_t *dev = H264_LL_GET_HW();
-    bool ena = true;
-    if ((uint32_t)device == (uint32_t)&dev->ctrl[0]) {
-        ena = h264_ll_get_mvm_en0(dev);
-    } else {
-        ena = h264_ll_get_mvm_en1(dev);
-    }
-    if (ena) {
-        h264_ll_get_mvm(H264_LL_GET_HW(), (uint8_t *)mv_mode, mv_fmt);
-        return;
-    }
-    *mv_mode = -1;
-    *mv_fmt = 0;
+    portENTER_CRITICAL(&s_mvm_lock);
+    h264_mv_merge_config_reg_t cfg = {.val = dev->mv_merge_config.val};
+    portEXIT_CRITICAL(&s_mvm_lock);
+    bool ena = device == &dev->ctrl[0] ? cfg.a_mv_merge_en : cfg.b_mv_merge_en;
+    *mv_mode = ena ? (int8_t)cfg.mv_merge_type : -1;
+    *mv_fmt = ena ? cfg.int_mv_out_en : 0;
 }
 
 uint32_t h264_hal_get_mvm_data_len(esp_h264_set_dev_t device)
@@ -160,16 +163,21 @@ void h264_hal_get_roi_reg(esp_h264_set_dev_t device, uint8_t *x, uint8_t *y, uin
     *qp = 0;
 }
 
+static void h264_hal_clear_roi(volatile h264_ctrl_regs_t *ctrl)
+{
+    h264_ll_disable_roi(ctrl);
+    for (uint8_t i = 0; i < 8; i++) {
+        h264_ll_set_roi_reg(ctrl, false, 0, 0, 0, 0, 0, i);
+    }
+}
+
 void h264_hal_set_roi_mode(esp_h264_set_dev_t device, int8_t roi_mode, int8_t none_roi_delta_qp)
 {
     if (roi_mode >= 0) {
         h264_ll_set_roi_cfg(device, roi_mode, none_roi_delta_qp);
         return;
     }
-    h264_ll_disable_roi(device);
-    for (uint8_t i = 0; i < 8; i++) {
-        h264_ll_set_roi_reg(device, false, 0, 0, 0, 0, 0, i);
-    }
+    h264_hal_clear_roi(device);
 }
 
 bool h264_hal_get_roi_mode(esp_h264_set_dev_t device, uint8_t *roi_mode, int8_t *none_roi_delta_qp)
@@ -231,13 +239,19 @@ void h264_hal_init(h264_hal_context_t *hal, h264_hal_context_cfg_t *cfg)
         h264_ll_set_chroma_dqp(&hal->dev->ctrl[i], cfg->cfg_ch[i].chroma_delta_qp, cfg->cfg_ch[i].chroma_dc_delta_qp);
         /* Enable deblocking */
         h264_ll_set_db_bypass(&hal->dev->ctrl[i], cfg->cfg_ch[i].db_bypass);
-        /* Disable ROI */
-        h264_ll_set_roi_cfg(&hal->dev->ctrl[i], cfg->cfg_ch[i].roi_mode, cfg->cfg_ch[i].roi_none_roi_qp);
+        /* Disable ROI and clear all eight regions before enabling a stream. */
+        h264_hal_clear_roi(&hal->dev->ctrl[i]);
         /* Disable RC */
         h264_ll_set_rc_en(&hal->dev->ctrl[i], cfg->cfg_ch[i].rc_ena);
-        /* Disable MVM */
-        h264_ll_set_mvm_en0(hal->dev, cfg->cfg_ch[i].mvm_ena);
     }
+    /* Both channel enables share one register. Publish them together rather
+     * than exposing a partially initialized channel pair. */
+    portENTER_CRITICAL(&s_mvm_lock);
+    h264_mv_merge_config_reg_t mv_cfg = {.val = hal->dev->mv_merge_config.val};
+    mv_cfg.a_mv_merge_en = cfg->cfg_ch[0].mvm_ena;
+    mv_cfg.b_mv_merge_en = cfg->cfg_ch[1].mvm_ena;
+    hal->dev->mv_merge_config.val = mv_cfg.val;
+    portEXIT_CRITICAL(&s_mvm_lock);
     /* Dual stream configure */
     if (cfg->dual_stream_en) {
         h264_ll_set_dual_stream(hal->dev);

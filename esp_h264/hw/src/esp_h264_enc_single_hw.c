@@ -9,6 +9,7 @@
 #include "esp_h264_alloc.h"
 #include "esp_h264_enc_single_hw.h"
 #include "esp_h264_enc_hw_param.h"
+#include "esp_h264_gray_patch.h"
 #include "esp_h264_intr_alloc.h"
 
 static const char *TAG = "H264_ENC.HW";
@@ -257,7 +258,23 @@ static esp_h264_err_t enc_process(esp_h264_enc_handle_t enc, esp_h264_enc_in_fra
     esp_h264_mutex_t mutex;
     esp_h264_enc_hw_get_mutex(hw_hd->param_hd, &mutex);
     esp_h264_mutex_lock(mutex, ESP_H264_MAX_DELAY);
-    ret = h264_hw_enc_gop_mode_process(hw_hd, in_frame->raw_data.buffer, out_frame->raw_data.buffer, out_frame->raw_data.len, &out_frame->length);
+    bool patch_grey = esp_h264_enc_hw_get_pic_type(hw_hd->param_hd) == ESP_H264_RAW_FMT_GREY;
+    ret = h264_hw_enc_gop_mode_process(hw_hd, in_frame->raw_data.buffer,
+                                       out_frame->raw_data.buffer,
+                                       out_frame->raw_data.len, &out_frame->length);
+    if (ret == ESP_H264_ERR_OK && patch_grey) {
+        uint32_t patched_len = 0;
+        ret = esp_h264_gray_patch_frame(out_frame->raw_data.buffer, out_frame->length,
+                                        out_frame->raw_data.len,
+                                        &patched_len);
+        if (ret == ESP_H264_ERR_OK) {
+            out_frame->length = patched_len;
+            esp_h264_cache_check_and_writeback(out_frame->raw_data.buffer, patched_len);
+        } else {
+            ESP_H264_LOGE(TAG, "GREY chroma patch failed (%d)", (int)ret);
+            out_frame->length = 0;
+        }
+    }
     esp_h264_mutex_unlock(mutex);
     /** Any non-OK result -- including ESP_H264_ERR_OVERFLOW -- means the caller did not receive
      *  a usable, complete bitstream for this frame. Even when the HW's own reconstruction
@@ -414,7 +431,6 @@ esp_h264_err_t esp_h264_enc_hw_new(const esp_h264_enc_cfg_hw_t *cfg, esp_h264_en
         ESP_H264_LOGE(TAG, "No memory for handle");
         return ESP_H264_ERR_MEM;
     }
-
     /** H.264 HAL initalization*/
     h264_hal_init(&hw_hd->h264_hal, &cfg_h264_hal);
 
