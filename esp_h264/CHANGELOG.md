@@ -5,6 +5,7 @@
 ### Features
 
 - Added ESP32-P4 hardware encoding for `ESP_H264_RAW_FMT_GREY` on the single and dual encoders. IDR slices, and a P slice whose first macroblock is Intra, are patched so decoders reconstruct neutral chroma (`U=V=128`)
+- Added runtime input-format switching for the ESP32-P4 single-stream hardware encoder. Supported RGB, YUV, and GREY formats can be selected without recreating the encoder on P4 rev3+; an accepted format change is applied at the next valid frame boundary and forces IDR. The caller must serialize format selection and frame submission
 
 ### Fixes
 

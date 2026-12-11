@@ -91,7 +91,8 @@ esp_h264_err_t esp_h264_enc_hw_get_mutex(esp_h264_enc_param_hw_handle_t handle, 
  *
  * @param[in]  handle  Hardware H.264 encoder parameter set handle
  *
- * @return Picture format from the configuration used to create the handle
+ * @note   The caller must hold the encoder parameter mutex.
+ * @return Current input picture format
  */
 esp_h264_raw_format_t esp_h264_enc_hw_get_pic_type(esp_h264_enc_param_hw_handle_t handle);
 
@@ -105,6 +106,23 @@ esp_h264_raw_format_t esp_h264_enc_hw_get_pic_type(esp_h264_enc_param_hw_handle_
  *       - false  No pending force-IDR request
  */
 bool esp_h264_enc_hw_take_force_idr(esp_h264_enc_param_hw_handle_t handle);
+
+#if HAL_CONFIG(CHIP_SUPPORT_MIN_REV) >= 300
+/**
+ * @brief  Queue the requested input format under the parameter mutex.
+ */
+esp_h264_err_t esp_h264_enc_hw_queue_input_format(esp_h264_enc_param_hw_handle_t handle,
+        esp_h264_raw_format_t pic_type);
+
+/**
+ * @brief  Validate the input size and apply the pending format before encoding.
+ *
+ * @note  The caller must hold the encoder parameter mutex. A failed validation
+ *        leaves the active format and pending IDR unchanged.
+ */
+esp_h264_err_t esp_h264_enc_hw_prepare_input_format(esp_h264_enc_param_hw_handle_t handle,
+        uint32_t input_len);
+#endif
 
 /**
  * @brief  Get the inital quantization parameter(QP)
