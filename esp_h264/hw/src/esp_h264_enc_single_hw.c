@@ -153,10 +153,10 @@ static esp_h264_err_t h264_hw_enc_gop_mode_process(esp_h264_hw_handle_t *hw_hd, 
     /** The descriptor's buffer must aligned 8 byte. */
     uint8_t *bs = esp_h264_enc_hw_slice_header_align8(out_frame, slice_nal_len, &hw_hd->h264_hal);
     int out_frame_len = (bs - out_frame);
-    /* Header is CPU-written; DMA2D then fills from `bs`, which usually shares a
-     * cache line with the header tail. Write back and drop that line so the later
-     * start-code store cannot C2M a stale first-MB over the DMA bitstream. */
-    esp_h264_cache_check_and_writeback_invalidate(out_frame, ALIGN_UP(slice_nal_len, 8) >> 3);
+    /* The caller may have dirtied any line of the output buffer. Write back
+     * the CPU-written header and invalidate the entire DMA destination before
+     * starting DMA so dirty lines cannot be evicted over the encoded output. */
+    esp_h264_cache_check_and_writeback_invalidate(out_frame, out_frame_size);
     /** Configure descriptor to prevent the input frame buffer and output frame buffer, MVM buffer changing */
     esp_h264_enc_hw_cfg_dma_yuv_bs(param_hd, &hw_hd->dma2d_hal, hw_hd->dsc_yuv, in_frame, hw_hd->dsc_bs, bs, out_frame_size - out_frame_len);
     esp_h264_err_t ret = esp_h264_enc_hw_cfg_dma_mvm(param_hd, &hw_hd->dma2d_hal);

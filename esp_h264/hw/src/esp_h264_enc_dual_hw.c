@@ -152,8 +152,9 @@ static inline esp_h264_err_t h264_hw_enc_frame_mode_process(esp_h264_hw_handle_t
     slice_nal_len += slice_bits;
     uint8_t *bs = esp_h264_enc_hw_slice_header_align8(out_frame, slice_nal_len, &hw_hd->h264_hal);
     int out_frame_len = (bs - out_frame);
-    /* See single HW encoder: drop the header cache line before DMA2D writes. */
-    esp_h264_cache_check_and_writeback_invalidate(out_frame, ALIGN_UP(slice_nal_len, 8) >> 3);
+    /* Clean the CPU-written header and any dirty lines in this stream's output
+     * buffer before DMA so later cache eviction cannot overwrite the bitstream. */
+    esp_h264_cache_check_and_writeback_invalidate(out_frame, out_frame_size);
     /** Configure descriptor */
     esp_h264_enc_hw_cfg_dma_yuv_bs(param_hd, &hw_hd->dma2d_hal, hw_hd->dsc_yuv, in_frame, hw_hd->dsc_bs, bs, out_frame_size - out_frame_len);
     esp_h264_err_t ret = esp_h264_enc_hw_cfg_dma_mvm(param_hd, &hw_hd->dma2d_hal);

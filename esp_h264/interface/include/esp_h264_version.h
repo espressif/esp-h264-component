@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define ESP_H264_VERSION "1.5.1"
+#define ESP_H264_VERSION "1.5.2"
 
 /**
  *  Features:
@@ -88,6 +88,9 @@ extern "C" {
  *     v1.5.1:
  *     - Fixed a Store Fault in H.264 NAL unit parsing caused by modifying read-only buffers
  *     - Fixed a bus hang during H.264 module reset by ensuring all DMA channels are idle before reset
+ *     v1.5.2:
+ *     - Added GREY hardware encoding and runtime input-format switching on ESP32-P4
+ *     - Updated software codec libraries and improved encoder and decoder regression coverage
  */
 
 /**
