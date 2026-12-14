@@ -87,6 +87,10 @@ def idf_version() -> str:
 @pytest.fixture
 @multi_dut_argument
 def config(request: pytest.FixtureRequest) -> str:
+    # Indirect parametrization passes the requested profile through request.param.
+    # A marker alone is not sufficient for pytest.mark.parametrize(..., indirect=True).
+    if hasattr(request, 'param'):
+        return request.param
     config_marker = list(request.node.iter_markers(name='config'))
     return config_marker[0].args[0] if config_marker else 'default'
 
@@ -111,31 +115,31 @@ def build_dir(
     """
     Resolve prebuilt CI artifacts under build_<target>_<config>.
 
-    Priority matches idf_build_apps --build-dir build_@t_@w:
-      1. <app_path>/<idf_version>/build_<target>_<config>
-      2. <app_path>/build_<target>_<config>
-      3. <app_path>/build
-      4. <app_path>
+    Prefer exact target and config matches in the versioned and flat directories.
+    The legacy build-directory fallback is only valid for the default profile.
+    An explicitly requested non-default configuration must never silently
+    select a different firmware.
     """
     assert target
     assert config
     check_dirs = []
     if idf_version:
         check_dirs.append(os.path.join(idf_version, f'build_{target}_{config}'))
-        check_dirs.append(os.path.join(idf_version, f'build_{target}'))
     check_dirs.append(f'build_{target}_{config}')
-    check_dirs.append('build')
-    check_dirs.append('.')
+    if config == 'default':
+        if idf_version:
+            check_dirs.append(os.path.join(idf_version, f'build_{target}'))
+        check_dirs.extend(['build', '.'])
     for check_dir in check_dirs:
         binary_path = os.path.join(app_path, check_dir)
         if os.path.isdir(binary_path):
-            logging.info('find valid binary path: %s', binary_path)
+            logging.info('find valid binary path: %s (target=%s, config=%s)', binary_path, target, config)
             return check_dir
         logging.warning(
             'checking binary path: %s ... missing ... try another place', binary_path)
 
     logging.error(
-        'no build dir for %s; build with idf-build-apps first', app_path)
+        'no build dir for %s (target=%s, config=%s); build with idf-build-apps first', app_path, target, config)
     sys.exit(1)
 
 

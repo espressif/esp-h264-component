@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.2
 
 ### Features
 
@@ -9,6 +9,7 @@
 
 ### Fixes
 
+- Rebuilt the software encoder and decoder libraries from the reviewed openh264 and tinyh264 fixes. Software tests cover a const Annex-B roundtrip, GOP and 16x16 pictures, rejected parameter sets, and a short output buffer
 - GREY chroma patch preserves emulation-prevention bytes, following NALs, and `rbsp_stop_one_bit` byte boundaries. It uses standard CAVLC `coeff_token` codes, parses `disable_deblocking_filter_idc` as `ue(v)`, and accounts for luma AC when locating Intra16x16 chroma DC in I and P slices
 - NAL writer stores all header bytes, including a partial slice byte, encodes `disable_deblocking_filter_idc` as `ue(v)`, and returns `ESP_H264_NAL_LEN_TOO_SMALL` when the SPS, PPS, or slice header does not fit. A short output buffer no longer wraps the slice DMA length. Constrained Baseline SPS sets `direct_8x8_inference_flag`
 - Hardware init leaves ROI disabled and clears MVM enable on both dual-stream channels. Disabling ROI clears all 8 regions, and region QP readback sign-extends the 7-bit field
