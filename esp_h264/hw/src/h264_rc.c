@@ -28,6 +28,10 @@ typedef struct esp_h264_rc {
 } esp_h264_rc_t;
 
 static const int init_mad[] = { 1, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9 };
+/* Both ESP32-P4 register layouts use 16-bit U and 12-bit MAD. */
+#define RC_RATE_MAX UINT16_MAX
+#define RC_MAD_MAX  4095u
+
 #define INIT_MAD_MAX_IDX ((int)(sizeof(init_mad) / sizeof(init_mad[0]) - 1))
 
 #define CLIP3(min, max, v) ((v) > (max) ? (max) : ((v) < (min) ? (min) : (v)))
@@ -108,17 +112,19 @@ void esp_h264_rc_start(esp_h264_rc_hd_t rc_hd, bool is_iframe, uint32_t *rate, u
 {
     esp_h264_rc_t *prc = (esp_h264_rc_t *)rc_hd;
     float mad_pred;
-    int target_frame_bits;
-    int target_mb_bits = 0;
+    int64_t target_frame_bits;
+    uint32_t target_mb_bits = 0;
 
     if (prc == NULL || rate == NULL || pred_mad == NULL || qp == NULL) {
         return;
     }
 
     mad_pred = prc->mad_last4_average;
-    target_frame_bits = (int)((prc->bits_per_frame * 10 - 4 * prc->frame_bits_last4_average) / 6);
+    target_frame_bits = ((int64_t)prc->bits_per_frame * 10 - (int64_t)prc->frame_bits_last4_average * 4) / 6;
     if (target_frame_bits < 1) {
         target_frame_bits = 1;
+    } else if (target_frame_bits > UINT32_MAX) {
+        target_frame_bits = UINT32_MAX;
     }
     prc->target_frame_bits = (uint32_t)target_frame_bits;
     if (prc->frame_bits_last4_average == 0) {
@@ -132,13 +138,11 @@ void esp_h264_rc_start(esp_h264_rc_hd_t rc_hd, bool is_iframe, uint32_t *rate, u
     prc->qpm = (int8_t)((int)prc->qp_average_frame + (int)prc->eqp);
     *qp = CLIP3(prc->qp_min, prc->qp_max, prc->qpm);
     *rate = 1;
-    *pred_mad = (uint32_t)prc->mad_frame_pred;
+    *pred_mad = (uint32_t)CLIP3(1.0f, (float)RC_MAD_MAX, prc->mad_frame_pred);
     if (!is_iframe) {
-        target_mb_bits = (int)(prc->target_frame_bits / prc->mb_cnt);
-        *rate = (uint32_t)(256.0f * target_mb_bits / prc->mad_frame_pred / 15);
-        if (*rate < 1) {
-            *rate = 1;
-        }
+        target_mb_bits = prc->target_frame_bits / prc->mb_cnt;
+        float rate_pred = 256.0f * target_mb_bits / prc->mad_frame_pred / 15;
+        *rate = (uint32_t)CLIP3(1.0f, (float)RC_RATE_MAX, rate_pred);
     }
 }
 
@@ -161,13 +165,13 @@ void esp_h264_rc_end(esp_h264_rc_hd_t rc_hd, uint32_t total_enc_bits, uint32_t f
 
     prc->mad[(prc->frame_num & 0x3)] = mad_cur;
     prc->frame_bits_last[(prc->frame_num & 0x3)] = total_enc_bits;
-    prc->frame_bits_last4_average = 0;
+    uint64_t frame_bits_sum = 0;
     prc->mad_last4_average = 0.0f;
     for (uint8_t i = 0; i < 4; i++) {
-        prc->frame_bits_last4_average += prc->frame_bits_last[i];
+        frame_bits_sum += prc->frame_bits_last[i];
         prc->mad_last4_average += prc->mad[i];
     }
-    prc->frame_bits_last4_average >>= 2;
+    prc->frame_bits_last4_average = (uint32_t)(frame_bits_sum >> 2);
     prc->mad_last4_average /= 4;
 
     bits_err = 1.0f * prc->frame_bits_last4_average / prc->bits_per_frame - 1.0f;
@@ -176,7 +180,7 @@ void esp_h264_rc_end(esp_h264_rc_hd_t rc_hd, uint32_t total_enc_bits, uint32_t f
     } else {
         prc->err_sum += bits_err;
     }
-    prc->eqp = (int8_t)CLIP3(-5, 5, (int)prc->err_sum);
+    prc->eqp = (int8_t)CLIP3(-5.0f, 5.0f, prc->err_sum);
     /* Enforce a minimum step of 1 when cumulative bit error is large, without capping the [-5, 5] range */
     err_bit_per_frame = 1.0f * prc->ebits / prc->bits_per_frame;
     if (err_bit_per_frame > 0.2f && prc->eqp < 1) {

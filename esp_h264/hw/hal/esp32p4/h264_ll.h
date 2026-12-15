@@ -34,6 +34,10 @@ static inline void h264_ll_reset_register(int group_id)
     HP_SYS_CLKRST.hp_rst_en2.reg_rst_en_h264 = 0;
 }
 
+/// use a macro to wrap the function, force the caller to use it in a critical section
+/// the critical section needs to declare the __DECLARE_RCC_ATOMIC_ENV variable in advance
+#define h264_ll_reset_register(...) (void)__DECLARE_RCC_ATOMIC_ENV; h264_ll_reset_register(__VA_ARGS__)
+
 /**
  * @brief  Enable the H264 clock for H264 encoder module
  *
@@ -45,6 +49,10 @@ static inline void h264_ll_enable_bus_clock(int group_id, bool enable)
     (void)group_id;
     HP_SYS_CLKRST.soc_clk_ctrl1.reg_h264_sys_clk_en = enable;
 }
+
+/// use a macro to wrap the function, force the caller to use it in a critical section
+/// the critical section needs to declare the __DECLARE_RCC_ATOMIC_ENV variable in advance
+#define h264_ll_enable_bus_clock(...) (void)__DECLARE_RCC_ATOMIC_ENV; h264_ll_enable_bus_clock(__VA_ARGS__)
 
 /**
  * @brief  Enable h264 clock
@@ -58,6 +66,10 @@ static inline void h264_ll_enable_dma_clock(int group_id, bool enable)
     HP_SYS_CLKRST.peri_clk_ctrl26.reg_h264_clk_en = enable;
 }
 
+/// use a macro to wrap the function, force the caller to use it in a critical section
+/// the critical section needs to declare the __DECLARE_RCC_ATOMIC_ENV variable in advance
+#define h264_ll_enable_dma_clock(...) (void)__DECLARE_RCC_ATOMIC_ENV; h264_ll_enable_dma_clock(__VA_ARGS__)
+
 /**
  * @brief  Set the clock source for the H264 interface
  *
@@ -70,6 +82,10 @@ static inline void h264_ll_set_dma_clock_source(int group_id, int source)
     (void)source;
     HP_SYS_CLKRST.peri_clk_ctrl26.reg_h264_clk_src_sel = 1;
 }
+
+/// use a macro to wrap the function, force the caller to use it in a critical section
+/// the critical section needs to declare the __DECLARE_RCC_ATOMIC_ENV variable in advance
+#define h264_ll_set_dma_clock_source(...) (void)__DECLARE_RCC_ATOMIC_ENV; h264_ll_set_dma_clock_source(__VA_ARGS__)
 
 /**
  * @brief  Get stream configure handle
@@ -178,6 +194,9 @@ static inline void h264_ll_dma_move_start(h264_dev_t *h264)
     h264->sys_ctrl.dma_move_start = 1;
 }
 
+/* sys_conf.db_tmp_ready_trigger_mb_num minimum. Width 80 is 5 macroblocks, so mb_width >> 1 is 2. */
+#define H264_LL_DB_TMP_TRIGGER_MB_MIN  3
+
 /**
  * @brief  Set width and height of picture in macroblocks
  *
@@ -185,11 +204,16 @@ static inline void h264_ll_dma_move_start(h264_dev_t *h264)
  * @param  mb_width   The width of picture in macroblocks
  * @param  mb_height  The height of picture in macroblock
  */
+
 static inline void h264_ll_set_mb(volatile h264_ctrl_regs_t *ctrl, uint8_t mb_width, uint8_t mb_height)
 {
+    uint8_t db_tmp_trigger = mb_width >> 1;
+    if (db_tmp_trigger < H264_LL_DB_TMP_TRIGGER_MB_MIN) {
+        db_tmp_trigger = H264_LL_DB_TMP_TRIGGER_MB_MIN;
+    }
     ctrl->sys_mb_res.sys_total_mb_y = mb_height;
     ctrl->sys_mb_res.sys_total_mb_x = mb_width;
-    ctrl->sys_conf.db_tmp_ready_trigger_mb_num = mb_width >> 1;
+    ctrl->sys_conf.db_tmp_ready_trigger_mb_num = db_tmp_trigger;
     ctrl->sys_conf.rec_ready_trigger_mb_lines = 4; // it is less than mb_height
 }
 
@@ -419,38 +443,45 @@ static inline bool h264_ll_get_roi_reg_en(volatile h264_ctrl_regs_t *ctrl, uint8
  * @param  qp       Quantization parameter(QP)
  * @param  reg_idx  The index of ROI region. It must be less than 8.
  */
+static inline int8_t h264_ll_sign_extend7(uint32_t val)
+{
+    return (int8_t)(((val & 0x7Fu) ^ 0x40u) - 0x40u);
+}
+
 static inline void h264_ll_get_roi_reg(volatile h264_ctrl_regs_t *ctrl, uint8_t *x, uint8_t *y, uint8_t *xlen, uint8_t *ylen, int8_t *qp, uint8_t reg_idx)
 {
+    uint32_t qp_raw = 0;
     *x = ctrl->roi_region[reg_idx].roi_region_x;
     *y = ctrl->roi_region[reg_idx].roi_region_y;
     *xlen = ctrl->roi_region[reg_idx].roi_region_x_len;
     *ylen = ctrl->roi_region[reg_idx].roi_region_y_len;
     switch (reg_idx) {
     case 0:
-        *qp = ctrl->roi_region0_3_qp.roi_region0_qp;
+        qp_raw = ctrl->roi_region0_3_qp.roi_region0_qp;
         break;
     case 1:
-        *qp = ctrl->roi_region0_3_qp.roi_region1_qp;
+        qp_raw = ctrl->roi_region0_3_qp.roi_region1_qp;
         break;
     case 2:
-        *qp = ctrl->roi_region0_3_qp.roi_region2_qp;
+        qp_raw = ctrl->roi_region0_3_qp.roi_region2_qp;
         break;
     case 3:
-        *qp = ctrl->roi_region0_3_qp.roi_region3_qp;
+        qp_raw = ctrl->roi_region0_3_qp.roi_region3_qp;
         break;
     case 4:
-        *qp = ctrl->roi_region4_7_qp.roi_region4_qp;
+        qp_raw = ctrl->roi_region4_7_qp.roi_region4_qp;
         break;
     case 5:
-        *qp = ctrl->roi_region4_7_qp.roi_region5_qp;
+        qp_raw = ctrl->roi_region4_7_qp.roi_region5_qp;
         break;
     case 6:
-        *qp = ctrl->roi_region4_7_qp.roi_region6_qp;
+        qp_raw = ctrl->roi_region4_7_qp.roi_region6_qp;
         break;
     case 7:
-        *qp = ctrl->roi_region4_7_qp.roi_region7_qp;
+        qp_raw = ctrl->roi_region4_7_qp.roi_region7_qp;
         break;
     }
+    *qp = h264_ll_sign_extend7(qp_raw);
 }
 
 /**
@@ -494,11 +525,6 @@ static inline void h264_ll_set_roi_cfg(volatile h264_ctrl_regs_t *ctrl, uint8_t 
     ctrl->roi_config.roi_en = 1;
     ctrl->roi_config.roi_mode = mode;
     ctrl->no_roi_region_qp_offset.no_roi_region_qp = none_roi_qp;
-}
-
-static inline int8_t h264_ll_sign_extend7(uint32_t val)
-{
-    return (int8_t)(((val & 0x7Fu) ^ 0x40u) - 0x40u);
 }
 
 /**

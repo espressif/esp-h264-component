@@ -15,8 +15,7 @@ void *esp_h264_aligned_malloc(uint32_t alignment, uint32_t n, uint32_t size, uin
 void *esp_h264_aligned_calloc(uint32_t alignment, uint32_t n, uint32_t size, uint32_t *actual_size, uint32_t caps)
 {
     *actual_size = ALIGN_UP(n * size, alignment);
-    void *out_ptr = heap_caps_aligned_calloc((size_t)alignment, (size_t)n, (size_t)size, caps);
-    return out_ptr;
+    return heap_caps_aligned_calloc((size_t)alignment, 1, (size_t) * actual_size, caps);
 }
 
 void *esp_h264_malloc_prefer(uint32_t n, uint32_t size, uint32_t *actual_size, uint32_t caps1, uint32_t caps2)

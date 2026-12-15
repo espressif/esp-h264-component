@@ -50,10 +50,10 @@ static esp_h264_err_t h264_sleep_retention_init(void)
         };
         err = sleep_retention_module_init(h264_regs_retention.module_id, &init_param);
         if (err != ESP_OK) {
-            ESP_H264_LOGW(TAG, "init sleep retention failed on h264, configuration may be lost after light sleep");
-        } else {
-            s_h264_platform.module_inited = true;
+            ESP_H264_LOGW(TAG, "init sleep retention failed on h264");
+            return ESP_H264_ERR_FAIL;
         }
+        s_h264_platform.module_inited = true;
     }
     return err;
 }

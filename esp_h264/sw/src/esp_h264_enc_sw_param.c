@@ -19,8 +19,9 @@ static esp_h264_err_t get_res(esp_h264_enc_param_t *handle, esp_h264_resolution_
 {
     esp_h264_enc_sw_param_t *param = __containerof(handle, esp_h264_enc_sw_param_t, sw_base);
     ISVCEncoder *pPtrEnc = param->pPtrEnc;
-    SEncParamBase base_param;
-    (*pPtrEnc)->GetOption(pPtrEnc, ENCODER_OPTION_SVC_ENCODE_PARAM_BASE, &base_param);
+    SEncParamBase base_param = { 0 };
+    ESP_H264_RET_ON_FALSE((*pPtrEnc)->GetOption(pPtrEnc, ENCODER_OPTION_SVC_ENCODE_PARAM_BASE, &base_param) == cmResultSuccess,
+                          ESP_H264_ERR_FAIL, TAG, "Failed to get encoder resolution");
     res->width = base_param.iPicWidth;
     res->height = base_param.iPicHeight;
     return ESP_H264_ERR_OK;
@@ -31,7 +32,8 @@ static esp_h264_err_t set_fps(esp_h264_enc_param_t *handle, uint8_t fps)
     esp_h264_enc_sw_param_t *param = __containerof(handle, esp_h264_enc_sw_param_t, sw_base);
     ISVCEncoder *pPtrEnc = param->pPtrEnc;
     float fps_tmp = fps;
-    (*pPtrEnc)->SetOption(pPtrEnc, ENCODER_OPTION_FRAME_RATE, &fps_tmp);
+    ESP_H264_RET_ON_FALSE((*pPtrEnc)->SetOption(pPtrEnc, ENCODER_OPTION_FRAME_RATE, &fps_tmp) == cmResultSuccess,
+                          ESP_H264_ERR_FAIL, TAG, "Failed to set encoder frame rate");
     return ESP_H264_ERR_OK;
 }
 
@@ -39,8 +41,9 @@ static esp_h264_err_t get_fps(esp_h264_enc_param_t *handle, uint8_t *fps)
 {
     esp_h264_enc_sw_param_t *param = __containerof(handle, esp_h264_enc_sw_param_t, sw_base);
     ISVCEncoder *pPtrEnc = param->pPtrEnc;
-    float fps_tmp;
-    (*pPtrEnc)->GetOption(pPtrEnc, ENCODER_OPTION_FRAME_RATE, &fps_tmp);
+    float fps_tmp = 0;
+    ESP_H264_RET_ON_FALSE((*pPtrEnc)->GetOption(pPtrEnc, ENCODER_OPTION_FRAME_RATE, &fps_tmp) == cmResultSuccess,
+                          ESP_H264_ERR_FAIL, TAG, "Failed to get encoder frame rate");
     *fps = fps_tmp;
     return ESP_H264_ERR_OK;
 }
@@ -50,7 +53,8 @@ static esp_h264_err_t set_gop(esp_h264_enc_param_t *handle, uint8_t gop)
     esp_h264_enc_sw_param_t *param = __containerof(handle, esp_h264_enc_sw_param_t, sw_base);
     ISVCEncoder *pPtrEnc = param->pPtrEnc;
     int32_t gop_tmp = gop;
-    (*pPtrEnc)->SetOption(pPtrEnc, ENCODER_OPTION_IDR_INTERVAL, &gop_tmp);
+    ESP_H264_RET_ON_FALSE((*pPtrEnc)->SetOption(pPtrEnc, ENCODER_OPTION_IDR_INTERVAL, &gop_tmp) == cmResultSuccess,
+                          ESP_H264_ERR_FAIL, TAG, "Failed to set encoder GOP");
     return ESP_H264_ERR_OK;
 }
 
@@ -59,31 +63,46 @@ static esp_h264_err_t get_gop(esp_h264_enc_param_t *handle, uint8_t *gop)
     esp_h264_enc_sw_param_t *param = __containerof(handle, esp_h264_enc_sw_param_t, sw_base);
     ISVCEncoder *pPtrEnc = param->pPtrEnc;
     int32_t gop_tmp = 0;
-    (*pPtrEnc)->GetOption(pPtrEnc, ENCODER_OPTION_IDR_INTERVAL, &gop_tmp);
+    ESP_H264_RET_ON_FALSE((*pPtrEnc)->GetOption(pPtrEnc, ENCODER_OPTION_IDR_INTERVAL, &gop_tmp) == cmResultSuccess,
+                          ESP_H264_ERR_FAIL, TAG, "Failed to get encoder GOP");
     *gop = gop_tmp;
     return ESP_H264_ERR_OK;
 }
 
 static esp_h264_err_t set_bitrate(esp_h264_enc_param_t *handle, uint32_t bitrate)
 {
+    ESP_H264_RET_ON_FALSE(bitrate > 0 && bitrate <= INT32_MAX, ESP_H264_ERR_ARG, TAG, "Invalid software bitrate");
     esp_h264_enc_sw_param_t *param = __containerof(handle, esp_h264_enc_sw_param_t, sw_base);
     ISVCEncoder *pPtrEnc = param->pPtrEnc;
-    SBitrateInfo info;
-    info.iLayer = SPATIAL_LAYER_ALL;
-    (*pPtrEnc)->GetOption(pPtrEnc, ENCODER_OPTION_MAX_BITRATE, &info);
-    (*pPtrEnc)->GetOption(pPtrEnc, ENCODER_OPTION_BITRATE, &info);
-    info.iBitrate = bitrate;
-    info.iLayer = SPATIAL_LAYER_ALL;
-    if (info.iBitrate < bitrate) {
-        (*pPtrEnc)->SetOption(pPtrEnc, ENCODER_OPTION_MAX_BITRATE, &info);
+    float fps = 0;
+    ESP_H264_RET_ON_FALSE((*pPtrEnc)->GetOption(pPtrEnc, ENCODER_OPTION_FRAME_RATE, &fps) == cmResultSuccess,
+                          ESP_H264_ERR_FAIL, TAG, "Failed to get encoder frame rate");
+    /* OpenH264 stores the requested bitrate before checking it against FPS. */
+    ESP_H264_RET_ON_FALSE((float)bitrate >= fps, ESP_H264_ERR_ARG, TAG, "Bitrate is below encoder frame rate");
+    SBitrateInfo max_info = {
+        .iLayer = SPATIAL_LAYER_ALL,
+    };
+    ESP_H264_RET_ON_FALSE((*pPtrEnc)->GetOption(pPtrEnc, ENCODER_OPTION_MAX_BITRATE, &max_info) == cmResultSuccess,
+                          ESP_H264_ERR_FAIL, TAG, "Failed to get maximum bitrate");
+
+    SBitrateInfo info = {
+        .iLayer = SPATIAL_LAYER_ALL,
+        .iBitrate = (int32_t)bitrate,
+    };
+    /* OpenH264 rejects a target above the current max. Raise max first. */
+    if (max_info.iBitrate < info.iBitrate) {
+        ESP_H264_LOGW(TAG, "Raise max bitrate from %d to %d", (int)max_info.iBitrate, (int)info.iBitrate);
+        ESP_H264_RET_ON_FALSE((*pPtrEnc)->SetOption(pPtrEnc, ENCODER_OPTION_MAX_BITRATE, &info) == cmResultSuccess,
+                              ESP_H264_ERR_FAIL, TAG, "Failed to raise maximum bitrate");
         info.iLayer = SPATIAL_LAYER_0;
-        (*pPtrEnc)->SetOption(pPtrEnc, ENCODER_OPTION_MAX_BITRATE, &info);
-        (*pPtrEnc)->SetOption(pPtrEnc, ENCODER_OPTION_BITRATE, &info);
+        ESP_H264_RET_ON_FALSE((*pPtrEnc)->SetOption(pPtrEnc, ENCODER_OPTION_MAX_BITRATE, &info) == cmResultSuccess,
+                              ESP_H264_ERR_FAIL, TAG, "Failed to raise layer maximum bitrate");
+        ESP_H264_RET_ON_FALSE((*pPtrEnc)->SetOption(pPtrEnc, ENCODER_OPTION_BITRATE, &info) == cmResultSuccess,
+                              ESP_H264_ERR_FAIL, TAG, "Failed to set layer bitrate");
         info.iLayer = SPATIAL_LAYER_ALL;
-        (*pPtrEnc)->SetOption(pPtrEnc, ENCODER_OPTION_BITRATE, &info);
-    } else {
-        (*pPtrEnc)->SetOption(pPtrEnc, ENCODER_OPTION_BITRATE, &info);
     }
+    ESP_H264_RET_ON_FALSE((*pPtrEnc)->SetOption(pPtrEnc, ENCODER_OPTION_BITRATE, &info) == cmResultSuccess,
+                          ESP_H264_ERR_FAIL, TAG, "Failed to set bitrate");
     return ESP_H264_ERR_OK;
 }
 
@@ -94,7 +113,8 @@ static esp_h264_err_t get_bitrate(esp_h264_enc_param_t *handle, uint32_t *bitrat
     SBitrateInfo info = {
         .iLayer = SPATIAL_LAYER_ALL,
     };
-    (*pPtrEnc)->GetOption(pPtrEnc, ENCODER_OPTION_BITRATE, &info);
+    ESP_H264_RET_ON_FALSE((*pPtrEnc)->GetOption(pPtrEnc, ENCODER_OPTION_BITRATE, &info) == cmResultSuccess,
+                          ESP_H264_ERR_FAIL, TAG, "Failed to get bitrate");
     *bitrate = info.iBitrate;
     return ESP_H264_ERR_OK;
 }
@@ -118,7 +138,7 @@ esp_h264_err_t esp_h264_enc_sw_new_param(esp_h264_enc_sw_param_cfg_t *cfg, esp_h
     /** Create a new parameter handle */
     uint32_t actual_size;
     esp_h264_enc_sw_param_t *param = (esp_h264_enc_sw_param_t *)esp_h264_calloc_prefer(1, sizeof(esp_h264_enc_sw_param_t), &actual_size, ESP_H264_MEM_SPIRAM, ESP_H264_MEM_INTERNAL);
-    ESP_H264_RET_ON_FALSE(param, ESP_H264_ERR_ARG, TAG, "No memory for handle");
+    ESP_H264_RET_ON_FALSE(param, ESP_H264_ERR_MEM, TAG, "No memory for handle");
 
     /* Parameter initalization */
     param->pPtrEnc = cfg->device;

@@ -40,6 +40,7 @@ static esp_h264_err_t dec_process(esp_h264_dec_handle_t dec, esp_h264_dec_in_fra
 
     retCode = h264bsdDecode(sw_hd->dec_hd, in_frame->raw_data.buffer, (u32 *)&length, &pic, (u32 *)&sw_hd->width, (u32 *)&sw_hd->height);
     in_frame->consume = in_frame->raw_data.len - length;
+    out_frame->frame_type = ESP_H264_FRAME_TYPE_INVALID;
     out_frame->outbuf = NULL;
     out_frame->out_size = 0;
     sw_hd->out_len = sw_hd->width * sw_hd->height + (sw_hd->width * sw_hd->height >> 1);
@@ -52,6 +53,7 @@ static esp_h264_err_t dec_process(esp_h264_dec_handle_t dec, esp_h264_dec_in_fra
         return ESP_H264_ERR_FAIL;
     /* The parsing of not picture data NALU is done, like SPS PPS.*/
     case H264BSD_RDY:
+    case H264BSD_HDRS_RDY:
         return ESP_H264_ERR_OK;
     /* The parsing of picture NALU is done for, like I-frame P-frame.*/
     case H264BSD_PIC_RDY:
@@ -116,7 +118,7 @@ esp_h264_err_t esp_h264_dec_sw_new(const esp_h264_dec_cfg_sw_t *cfg, esp_h264_de
     tinyh264_cfg.dualTaskPriority = CONFIG_ESP_H264_DUAL_TASK_PRIORITY;
 #endif
     sw_hd->dec_hd = h264bsdAlloc(&tinyh264_cfg);
-    ESP_H264_GOTO_ON_FALSE(sw_hd->dec_hd != NULL, ret, __dec_exit__, TAG, "No memory for decoder handle");
+    ESP_H264_GOTO_ON_FALSE(sw_hd->dec_hd != NULL, ESP_H264_ERR_MEM, __dec_exit__, TAG, "No memory for decoder handle");
 
     /** Encoder handle configure */
     sw_hd->base.open = dec_open;

@@ -43,8 +43,10 @@ typedef struct esp_h264_param {
     esp_h264_mutex_t           mutex;
 #if HAL_CONFIG(CHIP_SUPPORT_MIN_REV) >= 300
     h264_dma_pbyte_t           pbyte;
+    esp_h264_raw_format_t      pending_pic_type;
 #endif
     float                      bpp;
+    esp_h264_raw_format_t      pic_type;
 } esp_h264_param_t;
 
 #if HAL_CONFIG(CHIP_SUPPORT_MIN_REV) >= 300
@@ -52,6 +54,8 @@ typedef struct esp_h264_param {
 static h264_dma_pbyte_t esp_h264_get_pbyte_by_pic_type(esp_h264_raw_format_t pic_type)
 {
     switch (pic_type) {
+    case ESP_H264_RAW_FMT_GREY:
+        return H264_DMA_PBYTE_1;
     case ESP_H264_RAW_FMT_O_UYY_E_VYY:
         return H264_DMA_PBYTE_1_5;
     case ESP_H264_RAW_FMT_RGB565_LE:
@@ -67,6 +71,8 @@ static h264_dma_pbyte_t esp_h264_get_pbyte_by_pic_type(esp_h264_raw_format_t pic
 static h264_ori_color_space_t esp_h264_get_color_space_by_pic_type(esp_h264_raw_format_t pic_type)
 {
     switch (pic_type) {
+    case ESP_H264_RAW_FMT_GREY:
+        return H264_ORI_COLOR_SPACE_GRAY;
     case ESP_H264_RAW_FMT_BGR888:
         return H264_ORI_COLOR_SPACE_RGB888;
     case ESP_H264_RAW_FMT_RGB565_LE:
@@ -83,6 +89,27 @@ static h264_ori_color_space_t esp_h264_get_color_space_by_pic_type(esp_h264_raw_
 }
 
 #endif  /* HAL_CONFIG(CHIP_SUPPORT_MIN_REV) >= 300 */
+
+static esp_h264_err_t rebuild_param_sets(esp_h264_param_t *param)
+{
+    int sps_bits = esp_h264_enc_set_sps(param->nal_buf, param->nal_buf_len, param->height, param->width, param->fps);
+    if (sps_bits < 0) {
+        return ESP_H264_ERR_MEM;
+    }
+    uint32_t sps_bytes = (uint32_t)sps_bits >> 3;
+    int pps_bits = esp_h264_enc_set_pps(param->nal_buf + sps_bytes,
+                                        (uint16_t)(param->nal_buf_len - sps_bytes),
+                                        param->qp_init, true);
+    if (pps_bits < 0) {
+        return ESP_H264_ERR_MEM;
+    }
+    uint32_t total_bits = (uint32_t)sps_bits + (uint32_t)pps_bits;
+    if (total_bits > 0xFFFF) {
+        return ESP_H264_ERR_MEM;
+    }
+    param->nal_bit_len = (uint16_t)total_bits;
+    return ESP_H264_ERR_OK;
+}
 
 /** Basic parameter configure */
 static esp_h264_err_t get_res(esp_h264_enc_param_handle_t handle, esp_h264_resolution_t *res)
@@ -102,18 +129,18 @@ static esp_h264_err_t set_fps(esp_h264_enc_param_handle_t handle, uint8_t fps)
     if (fps == 0) {
         return ESP_H264_ERR_ARG;
     }
-    param->fps = fps;
     esp_h264_mutex_lock(param->mutex, ESP_H264_MAX_DELAY);
-    if (param->rc_hd) {
+    uint8_t fps_prev = param->fps;
+    param->fps = fps;
+    /* Regenerate full SPS+PPS blob before touching RC. SPS length can change. */
+    esp_h264_err_t ret = rebuild_param_sets(param);
+    if (ret != ESP_H264_ERR_OK) {
+        param->fps = fps_prev;
+    } else if (param->rc_hd) {
         esp_h264_enc_hw_rc_set_bt_fps(param->rc_hd, param->bitrate, param->fps);
     }
-    /* Regenerate full SPS+PPS blob; SPS length can change (e.g. VUI timing_info). */
-    param->nal_bit_len = esp_h264_enc_set_sps(param->nal_buf, param->nal_buf_len, param->height, param->width, param->fps);
-    param->nal_bit_len += esp_h264_enc_set_pps(param->nal_buf + (param->nal_bit_len >> 3),
-                          param->nal_buf_len - (param->nal_bit_len >> 3),
-                          param->qp_init, true);
     esp_h264_mutex_unlock(param->mutex);
-    return ESP_H264_ERR_OK;
+    return ret;
 }
 
 static esp_h264_err_t get_fps(esp_h264_enc_param_handle_t handle, uint8_t *fps)
@@ -144,12 +171,12 @@ static esp_h264_err_t set_bitrate(esp_h264_enc_param_handle_t handle, uint32_t b
 {
     esp_h264_enc_param_hw_handle_t param_base = __containerof(handle, esp_h264_enc_param_hw_t, base);
     esp_h264_param_t *param = __containerof(param_base, esp_h264_param_t, hw_base);
+    esp_h264_mutex_lock(param->mutex, ESP_H264_MAX_DELAY);
     param->bitrate = bitrate;
     if (param->rc_hd) {
-        esp_h264_mutex_lock(param->mutex, ESP_H264_MAX_DELAY);
         esp_h264_enc_hw_rc_set_bt_fps(param->rc_hd, bitrate, param->fps);
-        esp_h264_mutex_unlock(param->mutex);
     }
+    esp_h264_mutex_unlock(param->mutex);
     return ESP_H264_ERR_OK;
 }
 
@@ -169,6 +196,46 @@ static esp_h264_err_t force_idr(esp_h264_enc_param_handle_t handle)
     return ESP_H264_ERR_OK;
 }
 
+#if HAL_CONFIG(CHIP_SUPPORT_MIN_REV) >= 300
+esp_h264_err_t esp_h264_enc_hw_queue_input_format(esp_h264_enc_param_hw_handle_t handle,
+        esp_h264_raw_format_t pic_type)
+{
+    if (!ESP_H264_HW_IS_SUPPORTED_PIC_TYPE(pic_type)) {
+        return ESP_H264_ERR_ARG;
+    }
+    esp_h264_param_t *param = __containerof(handle, esp_h264_param_t, hw_base);
+    esp_h264_mutex_lock(param->mutex, ESP_H264_MAX_DELAY);
+    /* Do not touch MMIO or active DMA parameters from the setter. The latest
+     * accepted request is applied at the next valid frame boundary. */
+    param->pending_pic_type = pic_type;
+    esp_h264_mutex_unlock(param->mutex);
+    return ESP_H264_ERR_OK;
+}
+
+esp_h264_err_t esp_h264_enc_hw_prepare_input_format(esp_h264_enc_param_hw_handle_t handle,
+        uint32_t input_len)
+{
+    esp_h264_param_t *param = __containerof(handle, esp_h264_param_t, hw_base);
+    esp_h264_raw_format_t pic_type = param->pending_pic_type;
+    float bpp = ESP_H264_GET_BPP_BY_PIC_TYPE(pic_type);
+    uint32_t required = (uint32_t)((uint32_t)param->width * param->height * bpp);
+    if (input_len < required) {
+        /* Keep the pending request and any pending IDR intact for a retry. */
+        ESP_H264_LOGE(TAG, "Input buffer too small for requested format: %u < %u",
+                      (unsigned)input_len, (unsigned)required);
+        return ESP_H264_ERR_ARG;
+    }
+    if (param->pic_type != pic_type) {
+        h264_hal_set_ori_color_space(param->device, esp_h264_get_color_space_by_pic_type(pic_type));
+        param->pbyte = esp_h264_get_pbyte_by_pic_type(pic_type);
+        param->bpp = bpp;
+        param->pic_type = pic_type;
+        __atomic_store_n(&param->force_idr, true, __ATOMIC_RELEASE);
+    }
+    return ESP_H264_ERR_OK;
+}
+#endif
+
 /** HW special parameter configure */
 static esp_h264_err_t cfg_roi(esp_h264_enc_param_hw_handle_t handle, esp_h264_enc_roi_cfg_t cfg)
 {
@@ -182,11 +249,14 @@ static esp_h264_err_t cfg_roi(esp_h264_enc_param_hw_handle_t handle, esp_h264_en
 static esp_h264_err_t get_roi_cfg_info(esp_h264_enc_param_hw_handle_t handle, esp_h264_enc_roi_cfg_t *cfg)
 {
     esp_h264_param_t *param = __containerof(handle, esp_h264_param_t, hw_base);
+    esp_h264_mutex_lock(param->mutex, ESP_H264_MAX_DELAY);
     cfg->roi_mode = ESP_H264_ROI_MODE_DISABLE;
+    cfg->none_roi_delta_qp = 0;
     uint8_t roi_mode = 0;
     if (h264_hal_get_roi_mode(param->device, &roi_mode, &cfg->none_roi_delta_qp) == true) {
         cfg->roi_mode = roi_mode;
     }
+    esp_h264_mutex_unlock(param->mutex);
     return ESP_H264_ERR_OK;
 }
 
@@ -200,18 +270,30 @@ static esp_h264_err_t set_roi_reg(esp_h264_enc_param_hw_handle_t handle, esp_h26
     ESP_H264_RET_ON_FALSE(y_size <= param->mb_height, ESP_H264_ERR_ARG, TAG, "The sum of `len_y` and `y` is greater than `mb_height` ");
     uint8_t roi_mode = 0;
     int8_t none_roi_delta_qp = 0;
+    /* Check the mode and program its region under the same mutex. A
+     * concurrent ROI disable must not clear the region between these steps. */
+    esp_h264_mutex_lock(param->mutex, ESP_H264_MAX_DELAY);
     /* Check ROI function enable*/
     if (h264_hal_get_roi_mode(param->device, &roi_mode, &none_roi_delta_qp) == false) {
         /* When ROI function disable, the ROI region is meaningless. */
+        esp_h264_mutex_unlock(param->mutex);
         ESP_H264_LOGE(TAG, "ROI mode is disable. Please enable ROI mode first.");
         return ESP_H264_ERR_ARG;
     }
     switch (roi_mode) {
     case ESP_H264_ROI_MODE_DELTA_QP:
-        ESP_H264_RET_ON_FALSE((roi_reg.qp >= -ESP_H264_QP_MAX), ESP_H264_ERR_ARG, TAG, "In ESP_H264_ROI_MODE_DELTA_QP, ROI region QP less than -51");
+        if (roi_reg.qp < -ESP_H264_QP_MAX) {
+            esp_h264_mutex_unlock(param->mutex);
+            ESP_H264_LOGE(TAG, "In ESP_H264_ROI_MODE_DELTA_QP, ROI region QP less than %d", -ESP_H264_QP_MAX);
+            return ESP_H264_ERR_ARG;
+        }
         break;
     case ESP_H264_ROI_MODE_FIX_QP:
-        ESP_H264_RET_ON_FALSE((roi_reg.qp >= 0), ESP_H264_ERR_ARG, TAG, "In ESP_H264_ROI_MODE_FIX_QP, ROI region QP less than 0");
+        if (roi_reg.qp < 0) {
+            esp_h264_mutex_unlock(param->mutex);
+            ESP_H264_LOGE(TAG, "In ESP_H264_ROI_MODE_FIX_QP, ROI region QP less than 0");
+            return ESP_H264_ERR_ARG;
+        }
         break;
     default:
         break;
@@ -225,7 +307,6 @@ static esp_h264_err_t set_roi_reg(esp_h264_enc_param_hw_handle_t handle, esp_h26
         /* Close the ROI region */
         ena_reg = false;
     }
-    esp_h264_mutex_lock(param->mutex, ESP_H264_MAX_DELAY);
     h264_hal_set_roi_reg(param->device, ena_reg, roi_reg.x, roi_reg.y, roi_reg.len_x, roi_reg.len_y, roi_reg.qp, roi_reg.reg_idx);
     esp_h264_mutex_unlock(param->mutex);
     return ESP_H264_ERR_OK;
@@ -235,7 +316,9 @@ static esp_h264_err_t get_roi_reg(esp_h264_enc_param_hw_handle_t handle, esp_h26
 {
     esp_h264_param_t *param = __containerof(handle, esp_h264_param_t, hw_base);
     ESP_H264_RET_ON_FALSE(roi_reg->reg_idx < ESP_H264_ROI_SUP_NUM, ESP_H264_ERR_ARG, TAG, "Invalid `reg_idx` parameter");
+    esp_h264_mutex_lock(param->mutex, ESP_H264_MAX_DELAY);
     h264_hal_get_roi_reg(param->device, &roi_reg->x, &roi_reg->y, &roi_reg->len_x, &roi_reg->len_y, &roi_reg->qp, roi_reg->reg_idx);
+    esp_h264_mutex_unlock(param->mutex);
     return ESP_H264_ERR_OK;
 }
 
@@ -244,7 +327,7 @@ static esp_h264_err_t cfg_mv(esp_h264_enc_param_hw_handle_t handle, esp_h264_enc
     esp_h264_param_t *param = __containerof(handle, esp_h264_param_t, hw_base);
     if (cfg.mv_fmt >= ESP_H264_MVM_FMT_INVALID || cfg.mv_fmt < ESP_H264_MVM_FMT_ALL
             || cfg.mv_mode >= ESP_H264_MVM_MODE_INVALID || cfg.mv_mode < ESP_H264_MVM_MODE_DISABLE) {
-        ESP_H264_LOGE(TAG, "Configure is vaild. mv_mode %d mv_fmt %d", cfg.mv_fmt, cfg.mv_mode);
+        ESP_H264_LOGE(TAG, "Configure is invalid. mv_mode %d mv_fmt %d", cfg.mv_mode, cfg.mv_fmt);
         return ESP_H264_ERR_ARG;
     }
     esp_h264_mutex_lock(param->mutex, ESP_H264_MAX_DELAY);
@@ -355,7 +438,7 @@ esp_h264_err_t esp_h264_enc_hw_new_param(esp_h264_enc_hw_param_cfg_t *cfg, esp_h
     uint32_t actual_size;
     /** Create a new parameter handle */
     esp_h264_param_t *param = (esp_h264_param_t *)esp_h264_calloc_prefer(1, sizeof(esp_h264_param_t), &actual_size, ESP_H264_MEM_SPIRAM, ESP_H264_MEM_INTERNAL);
-    ESP_H264_RET_ON_FALSE(param, ESP_H264_ERR_ARG, TAG, "No memory for handle");
+    ESP_H264_RET_ON_FALSE(param, ESP_H264_ERR_MEM, TAG, "No memory for handle");
 
     /* Parameter initalization */
     param->device = cfg->device;
@@ -370,7 +453,7 @@ esp_h264_err_t esp_h264_enc_hw_new_param(esp_h264_enc_hw_param_cfg_t *cfg, esp_h
     /** Create RC handle */
     if (cfg->qp_min < cfg->qp_max) {
         param->rc_hd = esp_h264_enc_hw_rc_new(cfg->qp_max, cfg->qp_min, param->bitrate, param->fps, param->mb_width, param->mb_height);
-        ESP_H264_GOTO_ON_FALSE(param->rc_hd, ret, __exit__, TAG, "No memory for RC");
+        ESP_H264_GOTO_ON_FALSE(param->rc_hd, ESP_H264_ERR_MEM, __exit__, TAG, "No memory for RC");
     }
     /** Disable MV */
     h264_hal_set_mv_mode(param->device, (int8_t)ESP_H264_MVM_MODE_DISABLE, 0);
@@ -379,8 +462,8 @@ esp_h264_err_t esp_h264_enc_hw_new_param(esp_h264_enc_hw_param_cfg_t *cfg, esp_h
     param->nal_buf_len = SPS_PPS_BUF_SIZE;
     param->nal_buf = (uint8_t *)esp_h264_calloc_prefer(1, param->nal_buf_len, &actual_size, ESP_H264_MEM_INTERNAL, ESP_H264_MEM_SPIRAM);
     ESP_H264_GOTO_ON_FALSE(param->nal_buf, ESP_H264_ERR_MEM, __exit__, TAG, "No memory for NAL");
-    param->nal_bit_len = esp_h264_enc_set_sps(param->nal_buf, param->nal_buf_len, param->height, param->width, param->fps);
-    param->nal_bit_len += esp_h264_enc_set_pps(param->nal_buf + (param->nal_bit_len >> 3), param->nal_buf_len - (param->nal_bit_len >> 3), param->qp_init, true);
+    ret = rebuild_param_sets(param);
+    ESP_H264_GOTO_ON_FALSE(ret == ESP_H264_ERR_OK, ret, __exit__, TAG, "SPS/PPS does not fit nal buffer");
 
     /** Allocated reference frame and DB memory (malloc: large buffers, no need to zero) */
     param->ref = (uint8_t *)esp_h264_aligned_malloc(H264_DMA_ALIGN, 1, max_refame_buffer_size(param->mb_width), &actual_size, ESP_H264_MEM_INTERNAL_DMA);
@@ -412,8 +495,10 @@ esp_h264_err_t esp_h264_enc_hw_new_param(esp_h264_enc_hw_param_cfg_t *cfg, esp_h
     /** Set the picture type */
     h264_hal_set_ori_color_space(param->device, esp_h264_get_color_space_by_pic_type(cfg->pic_type));
     param->pbyte = esp_h264_get_pbyte_by_pic_type(cfg->pic_type);
+    param->pending_pic_type = cfg->pic_type;
 #endif
     /** Get the bits per pixel */
+    param->pic_type = cfg->pic_type;
     param->bpp = ESP_H264_GET_BPP_BY_PIC_TYPE(cfg->pic_type);
 
     /** Encoder handle configure */
@@ -439,6 +524,12 @@ __exit__:
     /** Delete the handle */
     esp_h264_enc_hw_del_param(&param->hw_base);
     return ret;
+}
+
+esp_h264_raw_format_t esp_h264_enc_hw_get_pic_type(esp_h264_enc_param_hw_handle_t handle)
+{
+    esp_h264_param_t *param = __containerof(handle, esp_h264_param_t, hw_base);
+    return param->pic_type;
 }
 
 esp_h264_err_t esp_h264_enc_hw_get_mutex(esp_h264_enc_param_hw_handle_t handle, esp_h264_mutex_t *out_mutex)
@@ -599,7 +690,7 @@ uint8_t *esp_h264_enc_hw_slice_header_align8(uint8_t *bs, int32_t bit_len, h264_
 {
     int32_t blen = bit_len >> 3;
     int32_t unaligned_blen = (blen & HW_DMA_BUF_ALIGN_SIZE);
-    uint32_t header[3];
+    uint32_t header[3] = { 0 };
     uint8_t *src = bs + (blen & (~HW_DMA_BUF_ALIGN_SIZE));
     uint8_t *dst = (uint8_t *)(&header[0]);
     for (int32_t i = 0; i < unaligned_blen; i++) {

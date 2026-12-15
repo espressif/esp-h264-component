@@ -36,9 +36,11 @@ ESP_H264 is Espressif's lightweight H.264 encoder and decoder component, offerin
 
 ## Supported chip
 
-| ESP_H264 Version | ESP32-S3  | ESP32-S31 | ESP32-P4  |
-| ---------------- | --------- | --------- | --------- |
-| v1.5.0           | Supported | Supported | Supported |
+| Chip | Software encoder | Software decoder | Hardware encoder | Configuration |
+| --- | --- | --- | --- | --- |
+| ESP32-S3 | Yes | Yes | — | — |
+| ESP32-S31 | Yes | Yes | — | Uses the C library by default. Enable `CONFIG_ESP_H264_S31_USE_ASM` for the assembly-optimized library and disable dual-task decoding when using it. |
+| ESP32-P4 | Yes | Yes | Yes | Selects the prebuilt library for the configured chip revision. GREY hardware encoding requires rev v3.0 or later. |
 
 ## Features
 
@@ -57,6 +59,7 @@ ESP_H264 is Espressif's lightweight H.264 encoder and decoder component, offerin
 | PPS                 | Supported PPS for all IDR frames                                    | Supported PPS for all IDR frames            |
 | unencoded data type | Supported ESP_H264_RAW_FMT_O_UYY_E_VYY/VUY/UYVY                     | Supported ESP_H264_RAW_FMT_YUYV             |
 |                     | Supported ESP_H264_RAW_FMT_BGR888/RGB565_LE                         | Supported ESP_H264_RAW_FMT_I420             |
+|                     | Supported ESP_H264_RAW_FMT_GREY on ESP32-P4 rev v3.0 and later      |                                             |
 | RC                  | Supported                                                           | Supported                                   |
 | de-blocking filter  | Supported                                                           | Supported                                   |
 | Single stream       | Supported                                                           | Supported                                   |

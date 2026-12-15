@@ -10,6 +10,7 @@
 #include "esp_h264_intr_alloc.h"
 #include "esp_h264_enc_dual_hw.h"
 #include "esp_h264_enc_hw_param.h"
+#include "esp_h264_gray_patch.h"
 
 static const char *TAG = "H264_ENC.HW.DUAL";
 
@@ -26,7 +27,7 @@ typedef struct esp_h264_hw_handle {
     uint8_t                     frame_num;
     uint8_t                     gop;
     uint8_t                     next_idx;
-    bool                        pair_overflow;
+    bool                        pair_force_idr;
     esp_h264_mutex_t            frame_done;
     esp_h264_intr_hd_t          intr_hd;
 #if HAL_CONFIG(CHIP_SUPPORT_MIN_REV) >= 300
@@ -136,11 +137,24 @@ static inline esp_h264_err_t h264_hw_enc_frame_mode_process(esp_h264_hw_handle_t
         slice_nal_len += nal_bit_len;
     }
     /** Configure slice header */
-    slice_nal_len += esp_h264_enc_hw_set_slice((uint8_t *)slice_start_code, out_frame_size - (slice_nal_len >> 3), !hw_hd->frame_num, hw_hd->frame_num, qp_delta, true);
+    uint32_t hdr_bytes = slice_nal_len >> 3;
+    if (hdr_bytes >= out_frame_size) {
+        ESP_H264_LOGE(TAG, "Out buffer too small for slice header");
+        *out_len = 0;
+        return ESP_H264_ERR_MEM;
+    }
+    int slice_bits = esp_h264_enc_hw_set_slice((uint8_t *)slice_start_code, out_frame_size - hdr_bytes, !hw_hd->frame_num, hw_hd->frame_num, qp_delta, true);
+    if (slice_bits < 0) {
+        ESP_H264_LOGE(TAG, "Out buffer too small for slice header");
+        *out_len = 0;
+        return ESP_H264_ERR_MEM;
+    }
+    slice_nal_len += slice_bits;
     uint8_t *bs = esp_h264_enc_hw_slice_header_align8(out_frame, slice_nal_len, &hw_hd->h264_hal);
     int out_frame_len = (bs - out_frame);
-    /* See single HW encoder: drop the header cache line before DMA2D writes. */
-    esp_h264_cache_check_and_writeback_invalidate(out_frame, ALIGN_UP(slice_nal_len, 8) >> 3);
+    /* Clean the CPU-written header and any dirty lines in this stream's output
+     * buffer before DMA so later cache eviction cannot overwrite the bitstream. */
+    esp_h264_cache_check_and_writeback_invalidate(out_frame, out_frame_size);
     /** Configure descriptor */
     esp_h264_enc_hw_cfg_dma_yuv_bs(param_hd, &hw_hd->dma2d_hal, hw_hd->dsc_yuv, in_frame, hw_hd->dsc_bs, bs, out_frame_size - out_frame_len);
     esp_h264_err_t ret = esp_h264_enc_hw_cfg_dma_mvm(param_hd, &hw_hd->dma2d_hal);
@@ -154,9 +168,10 @@ static inline esp_h264_err_t h264_hw_enc_frame_mode_process(esp_h264_hw_handle_t
     /** Start HW encoding */
     h264_start_frame_mode_enc(!hw_hd->frame_num, &hw_hd->h264_hal, &hw_hd->dma2d_hal);
 
-    if (esp_h264_mutex_lock(hw_hd->frame_done, (TickType_t)1000) != pdTRUE) {
+    if (esp_h264_mutex_lock(hw_hd->frame_done, (TickType_t)H264_TIME_OUT) != pdTRUE) {
         *out_len = 0;
         uint32_t bs_intraw = h264_dma_hal_get_bs_intr(&hw_hd->dma2d_hal);
+        h264_dma_hal_idle();
         h264_hal_reset(&hw_hd->h264_hal);
         h264_dma_hal_reset_counter_dbtmp(&hw_hd->dma2d_hal);
         h264_dma_hal_reset_counter_ref(&hw_hd->dma2d_hal);
@@ -212,6 +227,27 @@ static inline esp_h264_err_t h264_hw_enc_frame_mode_process(esp_h264_hw_handle_t
     return ESP_H264_ERR_OK;
 }
 
+static esp_h264_err_t patch_grey_frame(esp_h264_enc_param_hw_t *param_hd,
+                                       esp_h264_enc_out_frame_t *out_frame,
+                                       esp_h264_err_t ret)
+{
+    if (ret != ESP_H264_ERR_OK
+            || esp_h264_enc_hw_get_pic_type(param_hd) != ESP_H264_RAW_FMT_GREY) {
+        return ret;
+    }
+    uint32_t patched_len = 0;
+    ret = esp_h264_gray_patch_frame(out_frame->raw_data.buffer, out_frame->length,
+                                    out_frame->raw_data.len, &patched_len);
+    if (ret == ESP_H264_ERR_OK) {
+        out_frame->length = patched_len;
+        esp_h264_cache_check_and_writeback(out_frame->raw_data.buffer, patched_len);
+    } else {
+        ESP_H264_LOGE(TAG, "GREY chroma patch failed (%d)", (int)ret);
+        out_frame->length = 0;
+    }
+    return ret;
+}
+
 static esp_h264_err_t enc_process_one(esp_h264_enc_dual_handle_t enc, uint8_t encode_idx,
                                       esp_h264_enc_in_frame_t *in_frame, esp_h264_enc_out_frame_t *out_frame)
 {
@@ -256,22 +292,29 @@ static esp_h264_err_t enc_process_one(esp_h264_enc_dual_handle_t enc, uint8_t en
     esp_h264_err_t ret = h264_hw_enc_frame_mode_process(hw_hd, param_hd,
                          in_frame->raw_data.buffer, out_frame->raw_data.buffer,
                          out_frame->raw_data.len, &out_frame->length);
+    ret = patch_grey_frame(param_hd, out_frame, ret);
     esp_h264_mutex_unlock(mutex);
-    if (ret != ESP_H264_ERR_OK && ret != ESP_H264_ERR_OVERFLOW) {
+    if (ret == ESP_H264_ERR_OVERFLOW) {
+        /* HW completed the frame so its internal 0/1 toggle advanced. Keep 0→1
+         * order; force the next pair to IDR on both streams once stream 1 finishes. */
+        hw_hd->pair_force_idr = true;
+    } else if (ret != ESP_H264_ERR_OK) {
+        /* Fatal or pre-start error: HW either never started or was reset back to
+         * stream 0. Abort the current pair so the next call restarts from stream 0
+         * as IDR (which resets HW/DMA). */
         hw_hd->frame_num = 0;
-        hw_hd->pair_overflow = false;
-    } else if (ret == ESP_H264_ERR_OVERFLOW) {
-        /* Either stream of the pair lost its bitstream. Keep 0→1 order; force
-         * the next pair to IDR on both streams once this pair finishes. */
-        hw_hd->pair_overflow = true;
+        hw_hd->next_idx = 0;
+        hw_hd->pair_force_idr = false;
+        h264_sleep_retention_arm_canary();
+        return ret;
     }
     if (encode_idx == 1) {
-        if (hw_hd->pair_overflow) {
+        if (hw_hd->pair_force_idr) {
             hw_hd->frame_num = 0;
-        } else if (ret == ESP_H264_ERR_OK) {
+        } else {
             hw_hd->frame_num++;
         }
-        hw_hd->pair_overflow = false;
+        hw_hd->pair_force_idr = false;
     }
     hw_hd->next_idx ^= 1;
     h264_sleep_retention_arm_canary();
@@ -327,6 +370,7 @@ static esp_h264_err_t enc_process(esp_h264_enc_dual_handle_t enc, esp_h264_enc_i
     esp_h264_enc_hw_get_mutex(hw_hd->param_hd0, &mutex);
     esp_h264_mutex_lock(mutex, ESP_H264_MAX_DELAY);
     ret0 = h264_hw_enc_frame_mode_process(hw_hd, hw_hd->param_hd0, in_frame[0]->raw_data.buffer, out_frame[0]->raw_data.buffer, out_frame[0]->raw_data.len, &out_frame[0]->length);
+    ret0 = patch_grey_frame(hw_hd->param_hd0, out_frame[0], ret0);
     esp_h264_mutex_unlock(mutex);
     /** A true fatal error (not ESP_H264_ERR_OVERFLOW) may have left the shared HW/DMA state
      *  inconsistent, so skip stream1 entirely and force the next frame back to IDR. Overflow
@@ -340,6 +384,7 @@ static esp_h264_err_t enc_process(esp_h264_enc_dual_handle_t enc, esp_h264_enc_i
     esp_h264_enc_hw_get_mutex(hw_hd->param_hd1, &mutex);
     esp_h264_mutex_lock(mutex, ESP_H264_MAX_DELAY);
     ret1 = h264_hw_enc_frame_mode_process(hw_hd, hw_hd->param_hd1, in_frame[1]->raw_data.buffer, out_frame[1]->raw_data.buffer, out_frame[1]->raw_data.len, &out_frame[1]->length);
+    ret1 = patch_grey_frame(hw_hd->param_hd1, out_frame[1], ret1);
     esp_h264_mutex_unlock(mutex);
     if (ret1 != ESP_H264_ERR_OK && ret1 != ESP_H264_ERR_OVERFLOW) {
         hw_hd->frame_num = 0;
@@ -375,6 +420,7 @@ static esp_h264_err_t enc_close(esp_h264_enc_dual_handle_t enc)
         esp_h264_mutex_delete(hw_hd->frame_done);
         hw_hd->frame_done = NULL;
     }
+    h264_dma_hal_idle();
     h264_hal_reset(&hw_hd->h264_hal);
     h264_dma_hal_deinit(&hw_hd->dma2d_hal);
     return ESP_H264_ERR_OK;
@@ -385,7 +431,7 @@ static esp_h264_err_t enc_open(esp_h264_enc_dual_handle_t enc)
     esp_h264_hw_handle_t *hw_hd = __containerof(enc, esp_h264_hw_handle_t, base);
     hw_hd->frame_num = 0;
     hw_hd->next_idx = 0;
-    hw_hd->pair_overflow = false;
+    hw_hd->pair_force_idr = false;
     /** Enable H.264 interrupt */
     if (esp_h264_intr_alloc(0, h264_frame_isr, (void *)hw_hd, &hw_hd->intr_hd) == ESP_OK) {
         hw_hd->frame_done = esp_h264_mutex_create();

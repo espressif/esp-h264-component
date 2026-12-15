@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.5.2
+
+### Features
+
+- Added ESP32-P4 hardware encoding for `ESP_H264_RAW_FMT_GREY` on the single and dual encoders. IDR slices, and a P slice whose first macroblock is Intra, are patched so decoders reconstruct neutral chroma (`U=V=128`)
+- Added runtime input-format switching for the ESP32-P4 single-stream hardware encoder. Supported RGB, YUV, and GREY formats can be selected without recreating the encoder on P4 rev3+; an accepted format change is applied at the next valid frame boundary and forces IDR. The caller must serialize format selection and frame submission
+
+### Fixes
+
+- Rebuilt the software encoder and decoder libraries from the reviewed openh264 and tinyh264 fixes. Software tests cover a const Annex-B roundtrip, GOP and 16x16 pictures, rejected parameter sets, and a short output buffer
+- GREY chroma patch preserves emulation-prevention bytes, following NALs, and `rbsp_stop_one_bit` byte boundaries. It uses standard CAVLC `coeff_token` codes, parses `disable_deblocking_filter_idc` as `ue(v)`, and accounts for luma AC when locating Intra16x16 chroma DC in I and P slices
+- NAL writer stores all header bytes, including a partial slice byte, encodes `disable_deblocking_filter_idc` as `ue(v)`, and returns `ESP_H264_NAL_LEN_TOO_SMALL` when the SPS, PPS, or slice header does not fit. A short output buffer no longer wraps the slice DMA length. Constrained Baseline SPS sets `direct_8x8_inference_flag`
+- Hardware init leaves ROI disabled and clears MVM enable on both dual-stream channels. Disabling ROI clears all 8 regions, and region QP readback sign-extends the 7-bit field
+- Hardware rate control computes `target_frame_bits` in signed 64-bit math and 4-frame bit sums in 64-bit math, preventing unsigned underflow and 32-bit wraparound on large overshoots
+- Dual HW `process_one` aborts the pair and resets to stream 0 IDR on fatal or pre-start errors, preventing stream-index desync with the hardware
+- Hardware parameter updates lock `fps` and `bitrate` writes under the parameter mutex and zero-initialize the slice header alignment staging buffer
+- Light-sleep retention below revision 300 skips `pbyte`. The deblock-temp trigger is at least 3 macroblocks. Init failure returns `ESP_H264_ERR_FAIL`
+- Software encoder parameter helpers check OpenH264 `GetOption`/`SetOption` status, `set_bitrate` raises max bitrate before a higher target and rejects invalid values, odd width or height is rejected, RC and decoder allocation failure return `ESP_H264_ERR_MEM`, and `dec_process` resets `out_frame->frame_type` on entry
+- Fixed possible hangup caused by read-modify-writes of `HP_SYS_CLKRST` registers without the RCC spinlock
+  - ex. A concurrent AES or SHA update can be written back stale and hang those engines
+
+## 1.5.1
+
+### Fixes
+
+- Rebuilt `libtinyh264.a` from tinyh264 `c768ef6`. Emulation-prevention removal no longer writes a const Annex-B buffer, so ESP32-P4 no longer store-faults in `h264bsdExtractNalUnit`. Writable buffers can still opt into in-place removal with `h264bsdSetBitstreamMutable()`
+- Resetting the H264 module while a DMA channel still has an AXI burst in flight hangs the bus, and the next write to a DMA register store-faults. Create, close, and encode timeout now stop the encoder and wait until every channel is idle before that reset
+
 ## 1.5.0
 
 ### Features

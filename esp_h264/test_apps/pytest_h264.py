@@ -24,6 +24,13 @@ def test_h264_hw_esp32p4_v3(dut: IdfDut) -> None:
 
 @pytest.mark.esp32p4
 @pytest.mark.parametrize('target', ['esp32p4'], indirect=True)
+@pytest.mark.parametrize('config', ['p4_v3_dual_task'], indirect=True)
+def test_h264_sw_dual_task_esp32p4(dut: IdfDut) -> None:
+    dut.run_all_single_board_cases(group='sw_dual_task', timeout=20 * 60)
+
+
+@pytest.mark.esp32p4
+@pytest.mark.parametrize('target', ['esp32p4'], indirect=True)
 @pytest.mark.parametrize('config', ['p4_db_spiram'], indirect=True)
 def test_h264_hw_db_spiram(dut: IdfDut) -> None:
     dut.run_all_single_board_cases(group='db_spiram', timeout=60)

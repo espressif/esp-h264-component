@@ -41,6 +41,7 @@ typedef struct esp_h264_enc_param_if {
  * @return
  *       - ESP_H264_ERR_OK           Succeeded
  *       - ESP_H264_ERR_ARG          Invalid arguments passed
+ *       - ESP_H264_ERR_FAIL         Encoder failed to report the resolution
  *       - ESP_H264_ERR_UNSUPPORTED  Get resolution feature is not supported by the encoder
  */
 esp_h264_err_t esp_h264_enc_get_resolution(esp_h264_enc_param_handle_t handle, esp_h264_resolution_t *out_res);
@@ -60,6 +61,7 @@ esp_h264_err_t esp_h264_enc_get_resolution(esp_h264_enc_param_handle_t handle, e
  * @return
  *       - ESP_H264_ERR_OK           Succeeded
  *       - ESP_H264_ERR_ARG          Invalid arguments passed
+ *       - ESP_H264_ERR_FAIL         Encoder failed to update the frame rate
  *       - ESP_H264_ERR_UNSUPPORTED  Set FPS feature is not supported by the encoder
  */
 esp_h264_err_t esp_h264_enc_set_fps(esp_h264_enc_param_handle_t handle, uint8_t fps);
@@ -73,6 +75,7 @@ esp_h264_err_t esp_h264_enc_set_fps(esp_h264_enc_param_handle_t handle, uint8_t 
  * @return
  *       - ESP_H264_ERR_OK           Succeeded
  *       - ESP_H264_ERR_ARG          Invalid arguments passed
+ *       - ESP_H264_ERR_FAIL         Encoder failed to report the frame rate
  *       - ESP_H264_ERR_UNSUPPORTED  Get FPS feature is not supported by the encoder
  */
 esp_h264_err_t esp_h264_enc_get_fps(esp_h264_enc_param_handle_t handle, uint8_t *out_fps);
@@ -90,6 +93,7 @@ esp_h264_err_t esp_h264_enc_get_fps(esp_h264_enc_param_handle_t handle, uint8_t 
  * @return
  *       - ESP_H264_ERR_OK           Succeeded
  *       - ESP_H264_ERR_ARG          Invalid arguments passed
+ *       - ESP_H264_ERR_FAIL         Encoder failed to update the GOP
  *       - ESP_H264_ERR_UNSUPPORTED  Set GOP feature is not supported by the encoder
  */
 esp_h264_err_t esp_h264_enc_set_gop(esp_h264_enc_param_handle_t handle, uint8_t gop);
@@ -103,6 +107,7 @@ esp_h264_err_t esp_h264_enc_set_gop(esp_h264_enc_param_handle_t handle, uint8_t 
  * @return
  *       - ESP_H264_ERR_OK           Succeeded
  *       - ESP_H264_ERR_ARG          Invalid arguments passed
+ *       - ESP_H264_ERR_FAIL         Encoder failed to report the GOP
  *       - ESP_H264_ERR_UNSUPPORTED  Get GOP feature is not supported by the encoder
  */
 esp_h264_err_t esp_h264_enc_get_gop(esp_h264_enc_param_handle_t handle, uint8_t *out_gop);
@@ -111,11 +116,13 @@ esp_h264_err_t esp_h264_enc_get_gop(esp_h264_enc_param_handle_t handle, uint8_t 
  * @brief  This function sets the bitrate parameter for the H.264 encoder
  *
  * @param[in]  handle   It is a pointer to the H.264 encoding parameters structure
- * @param[in]  bitrate  The desired bitrate value
+ * @param[in]  bitrate  Desired bitrate in bits per second. For SW, it must be
+ *                      positive, at least the configured frame rate, and fit in a signed 32-bit integer.
  *
  * @return
  *       - ESP_H264_ERR_OK           Succeeded
  *       - ESP_H264_ERR_ARG          Invalid arguments passed
+ *       - ESP_H264_ERR_FAIL         SW codec rejected the setting; earlier steps of the update may have applied
  *       - ESP_H264_ERR_UNSUPPORTED  Set bitrate feature is not supported by the encoder
  */
 esp_h264_err_t esp_h264_enc_set_bitrate(esp_h264_enc_param_handle_t handle, uint32_t bitrate);
@@ -129,6 +136,7 @@ esp_h264_err_t esp_h264_enc_set_bitrate(esp_h264_enc_param_handle_t handle, uint
  * @return
  *       - ESP_H264_ERR_OK           Succeeded
  *       - ESP_H264_ERR_ARG          Invalid arguments passed
+ *       - ESP_H264_ERR_FAIL         SW codec could not report the bitrate; output is unchanged
  *       - ESP_H264_ERR_UNSUPPORTED  Get bitrate feature is not supported by the encoder
  */
 esp_h264_err_t esp_h264_enc_get_bitrate(esp_h264_enc_param_handle_t handle, uint32_t *out_bitrate);

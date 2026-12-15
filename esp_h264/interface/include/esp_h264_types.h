@@ -48,8 +48,11 @@ typedef enum {
  *        |-------------------------------|--------------|--------------|--------------|
  *        | ESP_H264_RAW_FMT_I420         |  supported   | unsupported |  supported   |
  *        |-------------------------------|--------------|--------------|--------------|
+ *        | ESP_H264_RAW_FMT_GREY         | unsupported  |  supported* | unsupported  |
+ *        |-------------------------------|--------------|--------------|--------------|
  *        | ESP_H264_RAW_FMT_O_UYY_E_VYY  | unsupported |  supported   | unsupported |
  *        |-------------------------------|--------------|--------------|--------------|
+ *        * ESP32-P4 hardware revision 3 and later.
  */
 typedef enum {
     ESP_H264_RAW_FMT_BGR888      = ESP_H264_4CC('B', 'G', 'R', '3'),  /*<! BGR888 */
@@ -58,6 +61,7 @@ typedef enum {
     ESP_H264_RAW_FMT_UYVY        = ESP_H264_4CC('U', 'Y', 'V', 'Y'),  /*<! UYVY */
     ESP_H264_RAW_FMT_YUYV        = ESP_H264_4CC('Y', 'U', 'Y', 'V'),  /*<! The storage format is YUV422 packed. The data order is Y U Y V... per line */
     ESP_H264_RAW_FMT_I420        = ESP_H264_4CC('Y', 'U', '1', '2'),  /*<! The storage format is YUV420 planar(IYUV). The data order is to store all Y first, then all U, and finally all V */
+    ESP_H264_RAW_FMT_GREY        = ESP_H264_4CC('G', 'R', 'E', 'Y'),  /*<! 8-bit greyscale. FourCC matches V4L2 GREY. HW output is patched to neutral chroma */
     ESP_H264_RAW_FMT_O_UYY_E_VYY = ESP_H264_4CC('O', 'U', 'E', 'V'),  /*<! The storage format is YUV420 packed, the data order is as follows
                                                                            |-------------|-------------------------------|
                                                                            | line number |         data order            |
@@ -238,7 +242,8 @@ typedef struct {
  * @return Bytes per pixel value
  */
 #define ESP_H264_GET_BPP_BY_PIC_TYPE(pic_type) \
-    ((pic_type) == ESP_H264_RAW_FMT_I420 || (pic_type) == ESP_H264_RAW_FMT_O_UYY_E_VYY ? 1.5f : \
+    ((pic_type) == ESP_H264_RAW_FMT_GREY ? 1.0f : \
+     (pic_type) == ESP_H264_RAW_FMT_I420 || (pic_type) == ESP_H264_RAW_FMT_O_UYY_E_VYY ? 1.5f : \
      (pic_type) == ESP_H264_RAW_FMT_RGB565_LE || (pic_type) == ESP_H264_RAW_FMT_UYVY || (pic_type) == ESP_H264_RAW_FMT_YUYV ? 2.0f : \
      3.0f)
 
@@ -258,6 +263,7 @@ typedef struct {
 /**
  * @brief  Check if picture type is supported by hardware (HW Version 3+)
  * @note   HW Version 3+ (CONFIG_ESP_REV_MIN_FULL >= 300) supports multiple formats including:
+ *         - ESP_H264_RAW_FMT_GREY (8-bit greyscale)
  *         - ESP_H264_RAW_FMT_BGR888 (24-bit RGB)
  *         - ESP_H264_RAW_FMT_RGB565_LE (16-bit RGB Little-Endian)
  *         - ESP_H264_RAW_FMT_VUY (YUV 4:4:4)
@@ -267,7 +273,8 @@ typedef struct {
  * @return true if supported, false otherwise
  */
 #define ESP_H264_HW_IS_SUPPORTED_PIC_TYPE(pic_type) \
-    ((pic_type) == ESP_H264_RAW_FMT_BGR888 || \
+    ((pic_type) == ESP_H264_RAW_FMT_GREY || \
+     (pic_type) == ESP_H264_RAW_FMT_BGR888 || \
      (pic_type) == ESP_H264_RAW_FMT_RGB565_LE || \
      (pic_type) == ESP_H264_RAW_FMT_VUY || \
      (pic_type) == ESP_H264_RAW_FMT_UYVY || \

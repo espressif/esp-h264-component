@@ -98,12 +98,29 @@ _Static_assert(H264_CORE_MID_WORDS == 1, "sys_status must be single word before 
 #define H264_DMA_OUT_CH_REGS_CNT     8U
 #define H264_DMA_IN_CH_REGS_CNT      7U
 #define H264_DMA_IN_CH5_REGS_CNT     7U
+#define H264_DMA_OUT_CH_MAP_0        0x90008185U
+#define H264_DMA_OUT_CH_MAP_1        0x1U
+#define H264_DMA_OUT_CH_MAP_2        0U
+#define H264_DMA_OUT_CH_MAP_3        0U
+#define H264_DMA_IN_CH_MAP_0         0x50185U
+#define H264_DMA_IN_CH_MAP_1         0x4U
+#define H264_DMA_IN_CH_MAP_2         0U
+#define H264_DMA_IN_CH_MAP_3         0U
+#define H264_DMA_IN_CH5_MAP_0        0x1002fU
+#define H264_DMA_IN_CH5_MAP_1        0x4U
+#define H264_DMA_IN_CH5_MAP_2        0U
+#define H264_DMA_IN_CH5_MAP_3        0U
+/* Bit 23 of the global map is pbyte. That register is absent before rev 300. */
+#if HAL_CONFIG(CHIP_SUPPORT_MIN_REV) >= 300
 #define H264_DMA_GLOBAL_REGS_CNT     12U
-
-static const uint32_t h264_dma_out_ch_map[4] = {0x90008185U, 0x1U, 0U, 0U};
-static const uint32_t h264_dma_in_ch_map[4]  = {0x50185U, 0x4U, 0U, 0U};
-static const uint32_t h264_dma_in_ch5_map[4] = {0x1002fU, 0x4U, 0U, 0U};
-static const uint32_t h264_dma_global_map[4] = {0x800fdfU, 0U, 0U, 0U};
+#define H264_DMA_GLOBAL_MAP_0        0x800fdfU
+#else
+#define H264_DMA_GLOBAL_REGS_CNT     11U
+#define H264_DMA_GLOBAL_MAP_0        0x000fdfU
+#endif
+#define H264_DMA_GLOBAL_MAP_1        0U
+#define H264_DMA_GLOBAL_MAP_2        0U
+#define H264_DMA_GLOBAL_MAP_3        0U
 
 /* DMA links before core: OUT [0..4], IN [5..9], in5 [10], global(rst_conf..) [11], pbyte [12] (rev≥300 only). */
 #if HAL_CONFIG(CHIP_SUPPORT_MIN_REV) >= 300
@@ -129,8 +146,8 @@ _Static_assert(offsetof(h264_dma_dev_t, pbyte) % sizeof(uint32_t) == 0, "h264_dm
         .config = REGDMA_LINK_ADDR_MAP_INIT(REGDMA_H264_LINK(pri), \
                                             H264_DMA_OUT_CH_BASE(i), H264_DMA_OUT_CH_BASE(i), \
                                             H264_DMA_OUT_CH_REGS_CNT, 0, 0, \
-                                            h264_dma_out_ch_map[0], h264_dma_out_ch_map[1], \
-                                            h264_dma_out_ch_map[2], h264_dma_out_ch_map[3]), \
+                                            H264_DMA_OUT_CH_MAP_0, H264_DMA_OUT_CH_MAP_1, \
+                                            H264_DMA_OUT_CH_MAP_2, H264_DMA_OUT_CH_MAP_3), \
         .owner = ENTRY(0) | ENTRY(2), \
     }
 #define H264_DMA_FIRST_IN(i, pri) \
@@ -138,8 +155,8 @@ _Static_assert(offsetof(h264_dma_dev_t, pbyte) % sizeof(uint32_t) == 0, "h264_dm
         .config = REGDMA_LINK_ADDR_MAP_INIT(REGDMA_H264_LINK(pri), \
                                             H264_DMA_IN_CH_BASE(i), H264_DMA_IN_CH_BASE(i), \
                                             H264_DMA_IN_CH_REGS_CNT, 0, 0, \
-                                            h264_dma_in_ch_map[0], h264_dma_in_ch_map[1], \
-                                            h264_dma_in_ch_map[2], h264_dma_in_ch_map[3]), \
+                                            H264_DMA_IN_CH_MAP_0, H264_DMA_IN_CH_MAP_1, \
+                                            H264_DMA_IN_CH_MAP_2, H264_DMA_IN_CH_MAP_3), \
         .owner = ENTRY(0) | ENTRY(2), \
     }
 #define H264_DMA_FIRST_IN5_GLOB \
@@ -147,16 +164,16 @@ _Static_assert(offsetof(h264_dma_dev_t, pbyte) % sizeof(uint32_t) == 0, "h264_dm
         .config = REGDMA_LINK_ADDR_MAP_INIT(REGDMA_H264_LINK(0x0b), \
                                             H264_DMA_IN_CH5_BASE, H264_DMA_IN_CH5_BASE, \
                                             H264_DMA_IN_CH5_REGS_CNT, 0, 0, \
-                                            h264_dma_in_ch5_map[0], h264_dma_in_ch5_map[1], \
-                                            h264_dma_in_ch5_map[2], h264_dma_in_ch5_map[3]), \
+                                            H264_DMA_IN_CH5_MAP_0, H264_DMA_IN_CH5_MAP_1, \
+                                            H264_DMA_IN_CH5_MAP_2, H264_DMA_IN_CH5_MAP_3), \
         .owner = ENTRY(0) | ENTRY(2), \
     }, \
     [11] = { \
         .config = REGDMA_LINK_ADDR_MAP_INIT(REGDMA_H264_LINK(0x0c), \
                                             H264_DMA_GLOBAL_BASE, H264_DMA_GLOBAL_BASE, \
                                             H264_DMA_GLOBAL_REGS_CNT, 0, 0, \
-                                            h264_dma_global_map[0], h264_dma_global_map[1], \
-                                            h264_dma_global_map[2], h264_dma_global_map[3]), \
+                                            H264_DMA_GLOBAL_MAP_0, H264_DMA_GLOBAL_MAP_1, \
+                                            H264_DMA_GLOBAL_MAP_2, H264_DMA_GLOBAL_MAP_3), \
         .owner = ENTRY(0) | ENTRY(2), \
     }
 
